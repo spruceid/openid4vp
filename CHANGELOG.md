@@ -119,6 +119,14 @@
   - Previously an unsigned request was accepted without checking `kid`, `client_id`, `trusted_dids` or any signature whenever the wallet metadata listed `none` in `request_object_signing_alg_values_supported`, so a verifier could claim any DID
   - The check runs before the supported-algorithm check, so listing `none` in the wallet metadata no longer re-enables unsigned requests
   - Wallets that relied on unsigned `decentralized_identifier` requests now get an error
+- **BREAKING**: `request_uri` and `response_uri` must use `https`, per OID4VP 1.0 Section 14.6
+  (BCP195). Debug builds also accept `http` on a loopback host. See `core::util::require_https`.
+  - `ResponseUri` parsing and `AuthorizationRequest::resolve_request()` (before the fetch)
+    apply the check.
+  - `VerifierBuilder::build()` refuses a non-`https` submission endpoint or `by_reference` URL.
+  - `ReqwestClient` uses `https_only` in release builds. GET and HEAD requests follow a redirect
+    only to a target that passes the check, and other requests follow none: a Response URI
+    that answers the Authorization Response with a redirect now fails the submission.
 
 ## [0.1.0]
 
