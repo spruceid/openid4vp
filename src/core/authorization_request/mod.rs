@@ -328,7 +328,11 @@ impl TryFrom<UntypedObject> for AuthorizationRequestObject {
         let (return_uri, response_mode) = match (
             redirect_uri,
             response_uri,
-            value.get_or_default::<ResponseMode>().parsing_error()?,
+            // OID4VP 1.0 §5.1: `response_mode` is REQUIRED.
+            value
+                .get::<ResponseMode>()
+                .context("'response_mode' is required")?
+                .parsing_error()?,
         ) {
             (_, _, ResponseMode::Unsupported(m)) => {
                 bail!("this 'response_mode' ({m}) is not currently supported")
@@ -525,6 +529,19 @@ mod test {
             authorization_request_object.response_mode,
             ResponseMode::DirectPostJwt
         );
+    }
+
+    #[test]
+    fn authorization_request_object_requires_response_mode() {
+        let untyped_object: UntypedObject = serde_json::from_value(json!({
+            "client_id": "redirect_uri:https://verifier.example/response",
+            "response_type": "vp_token",
+            "nonce": "n-0S6_WzA2Mj",
+            "response_uri": "https://verifier.example/response",
+        }))
+        .unwrap();
+        let error = AuthorizationRequestObject::try_from(untyped_object).unwrap_err();
+        assert_eq!(error.to_string(), "'response_mode' is required");
     }
 
     #[test]

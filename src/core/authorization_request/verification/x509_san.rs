@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use tracing::debug;
+use url::Url;
 use x509_cert::{
     ext::pkix::{name::GeneralName, SubjectAltName},
     Certificate,
@@ -8,10 +9,12 @@ use x509_cert::{
 use crate::core::{
     authorization_request::{
         parameters::{
-            ClientId, ClientIdScheme,
+            ClientId, ClientIdScheme, ExpectedOrigins,
             ResponseMode::{self},
         },
-        verification::x509::{get_header_certificate, validate_chain_and_signature},
+        verification::x509::{
+            get_header_certificate, validate_chain, validate_signature, X509Trust,
+        },
         AuthorizationRequestObject,
     },
     metadata::WalletMetadata,
@@ -24,24 +27,40 @@ use super::verifier::Verifier;
 ///
 /// This validates that:
 /// 1. The JWT header contains an `x5c` array with at least one certificate
-/// 2. The base64url-encoded DNS Subject Alternative Name of the leaf certificate matches the client_id
-/// 3. The FQDN of the redirect_uri value matches the client_id (only applicable to interactions not through DC API, and from untrusted client_ids)
-/// 4. The JWT signature is valid using the leaf certificate's public key
+/// 2. A DNS Subject Alternative Name of the leaf certificate matches the client_id
+/// 3. The JWT signature is valid using the leaf certificate's public key
+/// 4. The certificate chain leads to one of `trusted_roots`. If it does not, for any reason (no
+///    roots, an unknown root, or an expired or otherwise invalid certificate in the chain), the
+///    certificate is untrusted: the request is accepted only when its response goes back to the
+///    host the certificate names, and the result is [`X509Trust::Untrusted`]:
+///    - outside the DC API, the FQDN of the `response_uri` / `redirect_uri` must equal the
+///      client_id;
+///    - over the DC API, the host of every `expected_origins` entry must equal the client_id. The
+///      caller must also check that the calling origin is one of `expected_origins` (OID4VP 1.0
+///      Appendix A), as it must for any signed DC API request.
+/// 5. Outside the DC API, the FQDN of the `response_uri` / `redirect_uri` must equal the
+///    client_id even when the chain is trusted (OID4VP 1.0 §5.9.3), unless the chain is trusted
+///    and the client_id is in `trusted_client_ids`: then the verifier may choose any
+///    `response_uri`.
 ///
 /// # Arguments
 ///
 /// * `wallet_metadata` - The wallet's metadata, used to check supported signing algorithms
 /// * `request_object` - The decoded authorization request object
 /// * `request_jwt` - The original JWT string
-/// * `trusted_roots` - Optional trusted root certificates for chain validation - If `None`, chain validation is skipped (intended for tests only)
-/// * `trusted_client_ids` - Optional trusted `client_id` values - If `None` or empty, request_uri check is skipped
+/// * `trusted_roots` - Trusted root certificates for chain validation. `None` and an empty slice
+///   both mean that no certificate is trusted, so only the FQDN fallback above can accept the
+///   request.
+/// * `trusted_client_ids` - `client_id` values that may choose any `response_uri` when their
+///   chain is trusted. `None` and an empty slice both mean that every client_id must use a
+///   `response_uri` on its own host.
 pub fn validate<V: Verifier>(
     wallet_metadata: &WalletMetadata,
     request_object: &AuthorizationRequestObject,
     request_jwt: String,
     trusted_roots: Option<&[Certificate]>,
     trusted_client_ids: Option<&[ClientId]>,
-) -> Result<()> {
+) -> Result<X509Trust> {
     let (chain, alg) = get_header_certificate(wallet_metadata, &request_jwt)?;
     // Strip prefix if present
     let x509_san_dns_prefix = &format!("{}:", ClientIdScheme::X509_SAN_DNS);
@@ -80,37 +99,73 @@ pub fn validate<V: Verifier>(
         bail!("client_id does not match any DNS Subject Alternative Name")
     }
 
-    let resp_mode = request_object
-        .get::<ResponseMode>()
-        .context("failed to parse response_mode")?
-        .context("failed to find response_mode param")?;
-    let is_dc = matches!(resp_mode, ResponseMode::DcApi | ResponseMode::DcApiJwt);
+    validate_signature::<V>(&chain, alg, request_jwt)?;
+    let chain_error = validate_chain(&chain, trusted_roots).err();
 
-    if !is_dc {
-        if let Some(trusted_client_ids) = trusted_client_ids.filter(|ids| !ids.is_empty()) {
-            let is_client_id_trusted = trusted_client_ids
-                .iter()
-                .filter(|id| id.0.starts_with(x509_san_dns_prefix))
-                .any(|trusted_client_id| trusted_client_id == client_id);
-            if !is_client_id_trusted {
-                let redirect_uri = request_object.return_uri();
-                let fqdn = redirect_uri
-                    .host_str()
-                    .map(str::to_owned)
-                    .context("no host found in redirect_uri")?;
-                if client_id_source != fqdn {
+    let is_dc = matches!(
+        request_object.response_mode(),
+        ResponseMode::DcApi | ResponseMode::DcApiJwt
+    );
+
+    if is_dc {
+        if let Some(chain_error) = &chain_error {
+            let expected_origins: ExpectedOrigins = request_object
+                .get()
+                .context("expected_origins is required for an untrusted x509_san_dns certificate over the DC API")?
+                .context("failed to parse expected_origins")?;
+            if expected_origins.0.is_empty() {
+                bail!(
+                    "the certificate is not trusted ({chain_error}) and expected_origins is empty"
+                );
+            }
+            for origin in &expected_origins.0 {
+                let host = Url::parse(origin)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned));
+                if !host.is_some_and(|host| host.eq_ignore_ascii_case(client_id_source)) {
                     bail!(
-                        "redirect_uri FQDN {} does not match client_id {}",
-                        fqdn,
-                        client_id_source
+                        "expected origin {origin} does not match client_id {client_id_source}, and the certificate is not trusted: {chain_error}"
                     );
+                }
+            }
+        }
+    } else {
+        // OID4VP 1.0 §5.9.3: only a client_id the wallet trusts may choose its response_uri.
+        // A listed client_id counts only with a trusted chain, since an untrusted certificate
+        // can name any host.
+        let may_choose_response_uri = chain_error.is_none()
+            && trusted_client_ids.is_some_and(|trusted_client_ids| {
+                trusted_client_ids
+                    .iter()
+                    .filter(|id| id.0.starts_with(x509_san_dns_prefix))
+                    .any(|trusted_client_id| trusted_client_id == client_id)
+            });
+        if !may_choose_response_uri {
+            let redirect_uri = request_object.return_uri();
+            let fqdn = redirect_uri
+                .host_str()
+                .map(str::to_owned)
+                .context("no host found in redirect_uri")?;
+            if !fqdn.eq_ignore_ascii_case(client_id_source) {
+                match &chain_error {
+                    Some(chain_error) => bail!(
+                        "redirect_uri FQDN {fqdn} does not match client_id {client_id_source}, and the certificate is not trusted: {chain_error}"
+                    ),
+                    None => bail!(
+                        "redirect_uri FQDN {fqdn} does not match client_id {client_id_source}"
+                    ),
                 }
             }
         }
     }
 
-    validate_chain_and_signature::<V>(&chain, trusted_roots, alg, request_jwt)?;
-    Ok(())
+    Ok(match chain_error {
+        None => X509Trust::TrustedChain,
+        Some(chain_error) => {
+            debug!("x509_san_dns accepted without a trusted chain: {chain_error}");
+            X509Trust::Untrusted
+        }
+    })
 }
 
 #[cfg(test)]
@@ -172,7 +227,7 @@ mod tests {
                 .try_into()
                 .unwrap();
         let trusted_client_id = ClientId("x509_san_dns:leaf.example".to_string());
-        validate::<P256Verifier>(
+        let trust = validate::<P256Verifier>(
             &wallet(),
             &authorization_request_object,
             jwt,
@@ -180,6 +235,7 @@ mod tests {
             Some(&[trusted_client_id]),
         )
         .unwrap();
+        assert_eq!(trust, X509Trust::TrustedChain);
     }
 
     #[test]
@@ -335,5 +391,301 @@ mod tests {
             error_msg.contains("redirect_uri FQDN")
                 && error_msg.contains("does not match client_id")
         );
+    }
+
+    /// A self-signed leaf certificate for `dns_name`, and its key.
+    fn self_signed_leaf(dns_name: &str) -> (Certificate, SigningKey) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![dns_name.into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (
+            to_x509(&cert),
+            SigningKey::from_pkcs8_der(&key.serialize_der()).unwrap(),
+        )
+    }
+
+    fn validate_claims(
+        claims: serde_json::Value,
+        chain: &[&Certificate],
+        key: &SigningKey,
+        trusted_roots: Option<&[Certificate]>,
+    ) -> Result<X509Trust> {
+        let jwt = make_jwt(x5c_header("ES256", chain), claims, key);
+        let request: AuthorizationRequestObject =
+            ssi::claims::jwt::decode_unverified::<UntypedObject>(&jwt)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        validate::<P256Verifier>(&wallet(), &request, jwt, trusted_roots, None)
+    }
+
+    fn direct_post_claims(response_uri: &str) -> serde_json::Value {
+        json!({
+            "client_id": "x509_san_dns:leaf.example",
+            "response_type": "vp_token",
+            "nonce": "abc123",
+            "response_mode": "direct_post",
+            "response_uri": response_uri,
+        })
+    }
+
+    fn dc_api_claims(expected_origins: &[&str]) -> serde_json::Value {
+        json!({
+            "client_id": "x509_san_dns:leaf.example",
+            "response_type": "vp_token",
+            "nonce": "abc123",
+            "response_mode": "dc_api",
+            "expected_origins": expected_origins,
+        })
+    }
+
+    #[test]
+    fn trusted_chain_without_listed_client_id_needs_response_uri_on_its_host() {
+        let (chain, key) = issued_chain(&[
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        ]);
+        let roots = [chain.last().unwrap().clone()];
+        let trust = validate_claims(
+            direct_post_claims("https://leaf.example/response"),
+            &[&chain[0]],
+            &key,
+            Some(&roots),
+        )
+        .unwrap();
+        assert_eq!(trust, X509Trust::TrustedChain);
+
+        let other_client_id = [ClientId("x509_san_dns:other.example".to_string())];
+        for trusted_client_ids in [None, Some(&[][..]), Some(&other_client_id[..])] {
+            let jwt = make_jwt(
+                x5c_header("ES256", &[&chain[0]]),
+                direct_post_claims("https://other.example/response"),
+                &key,
+            );
+            let request: AuthorizationRequestObject =
+                ssi::claims::jwt::decode_unverified::<UntypedObject>(&jwt)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            let error = validate::<P256Verifier>(
+                &wallet(),
+                &request,
+                jwt,
+                Some(&roots),
+                trusted_client_ids,
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                error,
+                "redirect_uri FQDN other.example does not match client_id leaf.example"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_chain_and_listed_client_id_allow_any_response_uri() {
+        let (chain, key) = issued_chain(&[
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        ]);
+        let jwt = make_jwt(
+            x5c_header("ES256", &[&chain[0]]),
+            direct_post_claims("https://other.example/response"),
+            &key,
+        );
+        let request: AuthorizationRequestObject =
+            ssi::claims::jwt::decode_unverified::<UntypedObject>(&jwt)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let trust = validate::<P256Verifier>(
+            &wallet(),
+            &request,
+            jwt,
+            Some(&[chain.last().unwrap().clone()]),
+            Some(&[ClientId("x509_san_dns:leaf.example".to_string())]),
+        )
+        .unwrap();
+        assert_eq!(trust, X509Trust::TrustedChain);
+    }
+
+    #[test]
+    fn listed_client_id_with_untrusted_certificate_needs_response_uri_on_its_host() {
+        let (leaf, key) = self_signed_leaf("leaf.example");
+        let jwt = make_jwt(
+            x5c_header("ES256", &[&leaf]),
+            direct_post_claims("https://other.example/response"),
+            &key,
+        );
+        let request: AuthorizationRequestObject =
+            ssi::claims::jwt::decode_unverified::<UntypedObject>(&jwt)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let error = validate::<P256Verifier>(
+            &wallet(),
+            &request,
+            jwt,
+            None,
+            Some(&[ClientId("x509_san_dns:leaf.example".to_string())]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("does not match client_id") && error.contains("not trusted"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn untrusted_certificate_is_accepted_when_response_uri_host_matches() {
+        // OID4VP 1.0 §5.9.3: without trust in the certificate, the response must go to the
+        // host it names
+        let (leaf, key) = self_signed_leaf("leaf.example");
+        let (other_chain, _) = issued_chain(&[
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        ]);
+        let unrelated_roots = [other_chain.last().unwrap().clone()];
+        for roots in [None, Some(&[][..]), Some(&unrelated_roots[..])] {
+            let trust = validate_claims(
+                direct_post_claims("https://leaf.example/response"),
+                &[&leaf],
+                &key,
+                roots,
+            )
+            .unwrap();
+            assert_eq!(trust, X509Trust::Untrusted);
+        }
+    }
+
+    #[test]
+    fn untrusted_certificate_is_rejected_when_response_uri_host_differs() {
+        let (leaf, key) = self_signed_leaf("leaf.example");
+        let (other_chain, _) = issued_chain(&[
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        ]);
+        let unrelated_roots = [other_chain.last().unwrap().clone()];
+        for (roots, reason) in [
+            (None, "no trusted roots are configured"),
+            (Some(&[][..]), "no trusted roots are configured"),
+            (
+                Some(&unrelated_roots[..]),
+                "no trusted root is a valid issuer",
+            ),
+        ] {
+            let error = validate_claims(
+                direct_post_claims("https://attacker.example/response"),
+                &[&leaf],
+                &key,
+                roots,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("does not match client_id")
+                    && error.contains("not trusted")
+                    && error.contains(reason),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_certificate_still_needs_a_valid_signature() {
+        let (leaf, _) = self_signed_leaf("leaf.example");
+        let (_, other_key) = self_signed_leaf("leaf.example");
+        let error = validate_claims(
+            direct_post_claims("https://leaf.example/response"),
+            &[&leaf],
+            &other_key,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("signature could not be verified"), "{error}");
+    }
+
+    #[test]
+    fn dc_api_untrusted_certificate_needs_every_expected_origin_on_its_host() {
+        let (leaf, key) = self_signed_leaf("leaf.example");
+        let trust = validate_claims(
+            dc_api_claims(&["https://leaf.example"]),
+            &[&leaf],
+            &key,
+            None,
+        )
+        .unwrap();
+        assert_eq!(trust, X509Trust::Untrusted);
+
+        for origins in [
+            &["https://attacker.example"][..],
+            &["https://leaf.example", "https://attacker.example"][..],
+            &[][..],
+        ] {
+            let error = validate_claims(dc_api_claims(origins), &[&leaf], &key, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not trusted"), "{error}");
+        }
+    }
+
+    #[test]
+    fn untrusted_certificate_host_comparison() {
+        let (leaf, key) = self_signed_leaf("leaf.example");
+        let accepted = [
+            "https://LEAF.example/response",
+            "https://leaf.example:8443/response",
+        ];
+        for uri in accepted {
+            let trust = validate_claims(direct_post_claims(uri), &[&leaf], &key, None).unwrap();
+            assert_eq!(trust, X509Trust::Untrusted, "{uri}");
+        }
+        let refused = [
+            "https://leaf.example.attacker.example/response",
+            "https://leaf.example@attacker.example/response",
+            "https://attacker.example/leaf.example",
+            "https://leaf.example./response",
+            "https://sub.leaf.example/response",
+        ];
+        for uri in refused {
+            let error = validate_claims(direct_post_claims(uri), &[&leaf], &key, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not trusted"), "{uri}: {error}");
+        }
+
+        let mut dc_api_jwt = dc_api_claims(&["https://attacker.example"]);
+        dc_api_jwt["response_mode"] = json!("dc_api.jwt");
+        let error = validate_claims(dc_api_jwt, &[&leaf], &key, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not trusted"), "{error}");
+        for origin in ["not a url", "https://leaf.example.attacker.example"] {
+            let error = validate_claims(dc_api_claims(&[origin]), &[&leaf], &key, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not trusted"), "{origin}: {error}");
+        }
+    }
+
+    #[test]
+    fn dc_api_trusted_chain_allows_any_expected_origin() {
+        let (chain, key) = issued_chain(&[
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        ]);
+        let trust = validate_claims(
+            dc_api_claims(&["https://other.example"]),
+            &[&chain[0]],
+            &key,
+            Some(&[chain.last().unwrap().clone()]),
+        )
+        .unwrap();
+        assert_eq!(trust, X509Trust::TrustedChain);
     }
 }

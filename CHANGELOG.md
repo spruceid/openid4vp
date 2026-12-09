@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### X.509 verifier authentication (`skit-backport`)
+
+Trust chain validation for `x509_san_dns` and `x509_hash` Request Objects, backported from `main`
+(#78), with OID4VP 1.0 §5.9.3 applied whether or not trust roots are configured. Callers that
+bump to this revision should expect:
+
+- **BREAKING**: `x509_san::validate` takes a new `trusted_client_ids: Option<&[ClientId]>`
+  argument and returns `Result<X509Trust>` instead of `Result<()>`.
+- **BREAKING**: the `x5c` chain is validated against `trusted_roots` (issuer names and
+  signatures, CA and keyCertSign on issuers, pathLenConstraint, validity periods). `None` and an
+  empty slice both mean that no root is trusted; chain validation is never skipped.
+- **BREAKING**: an `x509_san_dns` certificate that does not chain to a trusted root is accepted
+  only when the response goes to the host it names: the `response_uri` / `redirect_uri` host,
+  or, over the DC API, the host of every `expected_origins` entry. The result is then
+  `X509Trust::Untrusted`, and the verifier's identity must not be shown as authenticated.
+- **BREAKING**: outside the DC API, an `x509_san_dns` request must use a `response_uri` /
+  `redirect_uri` on the client_id's host even when its chain is trusted. Only a client_id listed
+  in `trusted_client_ids`, with a trusted chain, may choose another host.
+- **BREAKING**: an `x509_hash` request is rejected unless its chain leads to a trusted root.
+- **BREAKING**: parsing an `AuthorizationRequestObject` fails with "'response_mode' is required"
+  when `response_mode` is missing (OID4VP 1.0 §5.1). It used to default to `direct_post`.
+- A leaf certificate with a KeyUsage extension must assert digitalSignature.
+- Every certificate in `x5c` must be valid DER, not only the leaf.
+- `x5c` entries are decoded with or without `=` padding, as before. `main` accepts padded base64
+  only, as RFC 7515 §4.1.6 specifies; verifiers should send padded values.
+- New: `x509::validate_chain`, `x509::validate_signature`, `x509::validate_chain_and_signature`,
+  `X509Trust`, `X509VerificationError` (including `NoTrustedRoots`), `P384Verifier`,
+  `RsaVerifier`, and `PartialEq` for `ClientId`.
+
 ### Added
 
 - **DCQL (Digital Credentials Query Language)** support per Section 6:
