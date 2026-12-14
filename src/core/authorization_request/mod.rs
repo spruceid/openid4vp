@@ -66,7 +66,19 @@ impl AuthorizationRequest {
     /// Per OID4VP v1.0 Section 5, this validates:
     /// - The `typ` header of Request Objects (MUST be `oauth-authz-req+jwt`)
     /// - The Client Identifier Prefix rules per Section 5.9
+    /// - The `client_id` of a Request Object against the Authorization Request's
+    ///   (Section 5.10.1)
     /// - The response mode requirements
+    ///
+    /// A request that passes client verification but uses `redirect_uri` with Response Mode
+    /// `direct_post` or `direct_post.jwt` fails with an [InvalidRequest] error, which the
+    /// caller can reach with `downcast_ref` and answer at its `response_uri` (Section 8.2).
+    ///
+    /// The caller must check that the Response Mode fits how the request arrived: refuse
+    /// `dc_api` and `dc_api.jwt` for a request that did not come through the Digital Credentials
+    /// API. This function does not know the transport. It takes the Response Mode from the
+    /// request, and for those two modes accepts a Request Object without a `client_id` outside it
+    /// (Appendix A.3.2).
     ///
     /// Custom wallet metadata can be provided, otherwise the default metadata for this profile is used.
     pub async fn validate<W: Wallet + ?Sized>(
@@ -74,17 +86,27 @@ impl AuthorizationRequest {
         wallet: &W,
     ) -> Result<AuthorizationRequestObject> {
         let (aro, jwt) = self.resolve_request(wallet.http_client()).await?;
+        let is_request_object = jwt.is_some();
         verify_request(wallet, &aro, jwt)
             .await
             .context("unable to validate Authorization Request")?;
-        let aro_client_id_raw = aro
-            .get::<ClientId>()
-            .map(|c| c.parsing_error().map(|c| c.0))
-            .transpose()?;
-        if let (Some(x), Some(y)) = (self.client_id, aro_client_id_raw) {
-            if x != y {
-                bail!("Authorization Request and Request Object have different client ids: '{x}' vs. '{y}'");
+        if is_request_object {
+            check_request_object_client_id(self.client_id.as_deref(), &aro)?;
+        }
+        if aro.get::<RedirectUri>().is_some()
+            && matches!(
+                aro.response_mode(),
+                ResponseMode::DirectPost | ResponseMode::DirectPostJwt
+            )
+        {
+            return Err(InvalidRequest {
+                description: format!(
+                    "'redirect_uri' must not be present with Response Mode '{}'",
+                    aro.response_mode()
+                ),
+                request: aro,
             }
+            .into());
         }
         Ok(aro)
     }
@@ -92,24 +114,14 @@ impl AuthorizationRequest {
     /// Returns the authorization request object and the JWT if it exists.
     ///
     /// Per OID4VP v1.0 Section 5, when a Request Object JWT is present,
-    /// the `typ` header MUST be `oauth-authz-req+jwt`.
-    ///
-    /// Note: For `redirect_uri` prefix, Section 5.9.3 states "The Authorization Request
-    /// MUST NOT be signed", so typ validation is relaxed for that case.
+    /// the `typ` header MUST be `oauth-authz-req+jwt`, whatever the Client Identifier Prefix.
     pub async fn resolve_request<H: AsyncHttpClient>(
         &self,
         http_client: &H,
     ) -> Result<(AuthorizationRequestObject, Option<String>)> {
-        // Check if this is a redirect_uri prefix (unsigned requests per Section 5.9.3)
-        let is_redirect_uri_prefix = self
-            .client_id
-            .as_ref()
-            .map(|c| c.starts_with("redirect_uri:"))
-            .unwrap_or(false);
-
         match &self.request_indirection {
             RequestIndirection::ByValue { request: jwt } => {
-                validate_request_object_typ(jwt, is_redirect_uri_prefix)?;
+                validate_request_object_typ(jwt)?;
                 let aro: AuthorizationRequestObject =
                     ssi::claims::jwt::decode_unverified::<UntypedObject>(jwt)
                         .context("unable to decode Authorization Request Object JWT")?
@@ -141,7 +153,7 @@ impl AuthorizationRequest {
                     )
                 }
 
-                validate_request_object_typ(&body, is_redirect_uri_prefix)?;
+                validate_request_object_typ(&body)?;
                 let aro: AuthorizationRequestObject =
                     ssi::claims::jwt::decode_unverified::<UntypedObject>(&body)
                         .context("unable to decode Authorization Request Object JWT")?
@@ -336,13 +348,13 @@ impl TryFrom<UntypedObject> for AuthorizationRequestObject {
             (_, _, ResponseMode::Unsupported(m)) => {
                 bail!("this 'response_mode' ({m}) is not currently supported")
             }
-            (Some(_), Some(_), _) => {
-                bail!("'response_uri' and 'redirect_uri' are mutually exclusive")
-            }
             (_, None, response_mode @ ResponseMode::DirectPost)
             | (_, None, response_mode @ ResponseMode::DirectPostJwt) => {
                 bail!("'response_uri' is required for this 'response_mode' ({response_mode})")
             }
+            // A `redirect_uri` next to `response_uri` is answered with `invalid_request` at
+            // `response_uri` (Section 8.2), so it is reported by `AuthorizationRequest::validate`
+            // after client verification rather than refused here.
             (_, Some(uri), response_mode @ ResponseMode::DirectPost)
             | (_, Some(uri), response_mode @ ResponseMode::DirectPostJwt) => {
                 (uri.parsing_error()?.0, response_mode)
@@ -391,16 +403,64 @@ impl DerefMut for AuthorizationRequestObject {
     }
 }
 
+/// An Authorization Request that the Wallet MUST answer with an `invalid_request`
+/// Authorization Response error (OID4VP v1.0 Section 8.2), rather than only refuse.
+///
+/// [AuthorizationRequest::validate] returns it inside its [anyhow::Error] (reach it with
+/// `downcast_ref`) only once the request has passed client verification. Send the error to
+/// `request`'s [return_uri](AuthorizationRequestObject::return_uri) with its
+/// [state](AuthorizationRequestObject::state). That `response_uri` is trusted exactly as far as a
+/// successful response would trust it: the [RequestVerifier](verification::RequestVerifier) for
+/// the Client Identifier Prefix must check that the client may use it (Section 5.9).
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("invalid_request: {description}")]
+pub struct InvalidRequest {
+    /// The parsed request, to read `response_uri`, `state` and the Response Mode from.
+    pub request: AuthorizationRequestObject,
+    /// Why the request is invalid, usable as the `error_description`.
+    pub description: String,
+}
+
+/// Compares the `client_id` of a Request Object with the Authorization Request's.
+///
+/// Per OID4VP v1.0 Section 5.10.1, the two "MUST be identical, including the Client
+/// Identifier Prefix", and the Request Object `client_id` claim is required (Section 5).
+/// A signed request over the Digital Credentials API carries no `client_id` outside the
+/// Request Object (Appendix A.3.2), so for Response Modes `dc_api` and `dc_api.jwt` a missing
+/// outer `client_id` is accepted. Callers of [AuthorizationRequest::validate] refuse those modes
+/// outside that API.
+fn check_request_object_client_id(
+    request_client_id: Option<&str>,
+    request_object: &AuthorizationRequestObject,
+) -> Result<()> {
+    let Some(object_client_id) = request_object.client_id() else {
+        bail!("Request Object is missing the required 'client_id' claim");
+    };
+    match request_client_id {
+        Some(request_client_id) if request_client_id != object_client_id.0 => bail!(
+            "Authorization Request and Request Object have different client ids: '{request_client_id}' vs. '{}'",
+            object_client_id.0
+        ),
+        Some(_) => Ok(()),
+        None if matches!(
+            request_object.response_mode(),
+            ResponseMode::DcApi | ResponseMode::DcApiJwt
+        ) =>
+        {
+            Ok(())
+        }
+        None => bail!(
+            "Authorization Request is missing the 'client_id' parameter that must match the Request Object's"
+        ),
+    }
+}
+
 /// Validates that a Request Object JWT has the required `typ` header.
 ///
 /// Per OID4VP v1.0 Section 5:
 /// "Wallets MUST NOT process Request Objects where the `typ` Header Parameter
 /// is not present or does not have the value `oauth-authz-req+jwt`."
-///
-/// However, for `redirect_uri` prefix (Section 5.9.3), "The Authorization Request
-/// MUST NOT be signed", so we relax validation for that case since it shouldn't
-/// be a JWT at all per the spec.
-fn validate_request_object_typ(jwt: &str, is_redirect_uri_prefix: bool) -> Result<()> {
+fn validate_request_object_typ(jwt: &str) -> Result<()> {
     let (headers_b64, _, _) = ssi::claims::jws::split_jws(jwt).context("invalid JWT structure")?;
 
     let headers_json_bytes = BASE64_URL_SAFE_NO_PAD
@@ -414,39 +474,12 @@ fn validate_request_object_typ(jwt: &str, is_redirect_uri_prefix: bool) -> Resul
 
     match typ {
         Some(t) if t == REQUEST_OBJECT_TYP => Ok(()),
-        Some(t) => {
-            if is_redirect_uri_prefix {
-                // For redirect_uri, the request shouldn't be signed per spec,
-                // so we're lenient about typ header
-                tracing::warn!(
-                    "Request Object has incorrect 'typ' header '{}' (expected '{}'), \
-                    but allowing for redirect_uri prefix per Section 5.9.3",
-                    t,
-                    REQUEST_OBJECT_TYP
-                );
-                Ok(())
-            } else {
-                bail!(
-                    "Request Object 'typ' header must be '{}', found '{}' (per OID4VP v1.0 Section 5)",
-                    REQUEST_OBJECT_TYP,
-                    t
-                )
-            }
-        }
-        None => {
-            if is_redirect_uri_prefix {
-                // For redirect_uri, the request shouldn't be signed per spec,
-                // so we're lenient about typ header
-                tracing::warn!(
-                    "Request Object missing 'typ' header (expected '{}'), \
-                    but allowing for redirect_uri prefix per Section 5.9.3",
-                    REQUEST_OBJECT_TYP
-                );
-                Ok(())
-            } else {
-                bail!("Request Object missing required 'typ' header (per OID4VP v1.0 Section 5)")
-            }
-        }
+        Some(t) => bail!(
+            "Request Object 'typ' header must be '{}', found '{}' (per OID4VP v1.0 Section 5)",
+            REQUEST_OBJECT_TYP,
+            t
+        ),
+        None => bail!("Request Object missing required 'typ' header (per OID4VP v1.0 Section 5)"),
     }
 }
 
@@ -671,7 +704,7 @@ mod test {
         // Payload: {"client_id":"test"}
         let jwt =
             "eyJhbGciOiJub25lIiwidHlwIjoib2F1dGgtYXV0aHotcmVxK2p3dCJ9.eyJjbGllbnRfaWQiOiJ0ZXN0In0.";
-        assert!(validate_request_object_typ(jwt, false).is_ok());
+        assert!(validate_request_object_typ(jwt).is_ok());
     }
 
     #[test]
@@ -679,7 +712,7 @@ mod test {
         // JWT without typ header: {"alg":"none"}
         // Payload: {"client_id":"test"}
         let jwt = "eyJhbGciOiJub25lIn0.eyJjbGllbnRfaWQiOiJ0ZXN0In0.";
-        let err = validate_request_object_typ(jwt, false).unwrap_err();
+        let err = validate_request_object_typ(jwt).unwrap_err();
         assert!(err.to_string().contains("missing required 'typ' header"));
     }
 
@@ -688,23 +721,7 @@ mod test {
         // JWT with wrong typ header: {"alg":"none","typ":"JWT"}
         // Payload: {"client_id":"test"}
         let jwt = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJjbGllbnRfaWQiOiJ0ZXN0In0.";
-        let err = validate_request_object_typ(jwt, false).unwrap_err();
+        let err = validate_request_object_typ(jwt).unwrap_err();
         assert!(err.to_string().contains("must be 'oauth-authz-req+jwt'"));
-    }
-
-    #[test]
-    fn validate_request_object_typ_missing_allowed_for_redirect_uri() {
-        // JWT without typ header: {"alg":"none"}
-        // For redirect_uri prefix, this should be allowed (with warning)
-        let jwt = "eyJhbGciOiJub25lIn0.eyJjbGllbnRfaWQiOiJ0ZXN0In0.";
-        assert!(validate_request_object_typ(jwt, true).is_ok());
-    }
-
-    #[test]
-    fn validate_request_object_typ_wrong_allowed_for_redirect_uri() {
-        // JWT with wrong typ header: {"alg":"none","typ":"JWT"}
-        // For redirect_uri prefix, this should be allowed (with warning)
-        let jwt = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJjbGllbnRfaWQiOiJ0ZXN0In0.";
-        assert!(validate_request_object_typ(jwt, true).is_ok());
     }
 }

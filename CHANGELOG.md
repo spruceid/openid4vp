@@ -28,6 +28,7 @@
   - `verifier_attestation`: Verifier attestation JWT-based identification
   - `origin`: Reserved for Digital Credentials API (Wallet MUST reject)
 - New `X509SanDnsClient` verifier client for `x509_san_dns` scheme
+- `authorization_request::InvalidRequest` error, returned by `AuthorizationRequest::validate()` for a request the Wallet must answer with an `invalid_request` Authorization Response error. It carries the parsed request, so the Wallet can send the error to its `response_uri` with its `state`
 - **ISO 18013-7 mdoc support** for OID4VP v1.0 (Section B.2.6):
   - `Handover` struct for redirect flow per Section B.2.6.1
   - `DcApiHandover` struct for Digital Credentials API flow per Section B.2.6.2
@@ -75,6 +76,8 @@
 - **BREAKING**: Wallet metadata parameter renamed per Section 10.1:
   - `client_id_schemes_supported` → `client_id_prefixes_supported`
   - `WalletMetadata::add_client_id_schemes_supported()` → `add_client_id_prefixes_supported()`
+- **BREAKING**: `AuthorizationRequestObject` parsing accepts `redirect_uri` next to `response_uri` for Response Modes `direct_post` and `direct_post.jwt`. `AuthorizationRequest::validate()` then returns an `InvalidRequest` error after client verification, per Section 8.2 ("the Wallet MUST return an `invalid_request` Authorization Response error")
+- **BREAKING**: `WalletMetadata::add_client_id_prefixes_supported()` on metadata without a `client_id_prefixes_supported` list creates the list with only the given prefixes. It no longer adds the `pre-registered` default that applies when the list is absent, so a Wallet advertises only the prefixes it lists
 - **BREAKING**: Verifier metadata key renamed per Section 11.1:
   - `VpFormats::KEY` changed from `vp_formats` to `vp_formats_supported`
 ### Removed
@@ -115,6 +118,10 @@
 
 ### Security
 
+- **BREAKING**: Request Objects for the `redirect_uri` Client Identifier Prefix must carry `typ: oauth-authz-req+jwt` like any other Request Object, per Section 5 ("Wallets MUST NOT process Request Objects where the `typ` Header Parameter is not present or does not have the value `oauth-authz-req+jwt`")
+- **BREAKING**: `AuthorizationRequest::validate()` requires the `client_id` of a Request Object to be present and identical to the Authorization Request's `client_id`, per Section 5.10.1 ("MUST be identical, including the Client Identifier Prefix")
+  - Requests where only one side carried a `client_id` were accepted without comparison
+  - A signed request over the Digital Credentials API (Response Mode `dc_api` or `dc_api.jwt`) needs no `client_id` outside the Request Object (Appendix A.3.2)
 - **BREAKING**: `verification::did::verify_with_resolver()` now rejects unsigned Request Objects (`alg: none`, case-insensitive) for the `decentralized_identifier` Client Identifier Prefix, per Section 5.9.3 ("the request MUST be signed with a private key associated with the DID")
   - Previously an unsigned request was accepted without checking `kid`, `client_id`, `trusted_dids` or any signature whenever the wallet metadata listed `none` in `request_object_signing_alg_values_supported`, so a verifier could claim any DID
   - The check runs before the supported-algorithm check, so listing `none` in the wallet metadata no longer re-enables unsigned requests

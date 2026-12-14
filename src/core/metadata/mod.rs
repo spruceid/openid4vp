@@ -70,14 +70,19 @@ impl WalletMetadata {
 
     /// Add a client ID prefix to the list of the client ID prefixes supported.
     ///
-    /// This method will construct a `client_id_prefixes_supported` property in the
-    /// wallet metadata if none exists previously, otherwise, this method will append
-    /// the client ID prefixes to the existing list.
+    /// If the wallet metadata has no `client_id_prefixes_supported` property, this method
+    /// creates one with only the given prefixes: the `pre-registered` default that applies
+    /// when the property is absent is not carried over. Otherwise, it appends the prefixes
+    /// to the existing list.
     pub fn add_client_id_prefixes_supported(
         &mut self,
         client_id_prefixes: &[ClientIdScheme],
     ) -> Result<()> {
-        let mut supported = self.0.get_or_default::<ClientIdPrefixesSupported>()?;
+        let mut supported = self
+            .0
+            .get::<ClientIdPrefixesSupported>()
+            .transpose()?
+            .unwrap_or(ClientIdPrefixesSupported(Vec::new()));
 
         // Insert the prefix.
         supported.0.extend_from_slice(client_id_prefixes);
