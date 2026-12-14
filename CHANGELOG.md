@@ -76,8 +76,8 @@
 - **BREAKING**: Wallet metadata parameter renamed per Section 10.1:
   - `client_id_schemes_supported` → `client_id_prefixes_supported`
   - `WalletMetadata::add_client_id_schemes_supported()` → `add_client_id_prefixes_supported()`
-- `AuthorizationRequestObject` parsing accepts `redirect_uri` next to `response_uri` for Response Modes `direct_post` and `direct_post.jwt`. `AuthorizationRequest::validate()` then returns an `InvalidRequest` error after client verification, per Section 8.2 ("the Wallet MUST return an `invalid_request` Authorization Response error")
-- `WalletMetadata::add_client_id_prefixes_supported()` on metadata without a `client_id_prefixes_supported` list creates the list with only the given prefixes. It no longer adds the `pre-registered` default that applies when the list is absent, so a Wallet advertises only the prefixes it lists
+- **BREAKING**: `AuthorizationRequestObject` parsing accepts `redirect_uri` next to `response_uri` for Response Modes `direct_post` and `direct_post.jwt`. `AuthorizationRequest::validate()` then returns an `InvalidRequest` error after client verification, per Section 8.2 ("the Wallet MUST return an `invalid_request` Authorization Response error")
+- **BREAKING**: `WalletMetadata::add_client_id_prefixes_supported()` on metadata without a `client_id_prefixes_supported` list creates the list with only the given prefixes. It no longer adds the `pre-registered` default that applies when the list is absent, so a Wallet advertises only the prefixes it lists
 - **BREAKING**: Verifier metadata key renamed per Section 11.1:
   - `VpFormats::KEY` changed from `vp_formats` to `vp_formats_supported`
 ### Removed
