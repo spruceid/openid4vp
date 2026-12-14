@@ -331,7 +331,7 @@ impl TryFrom<UntypedObject> for AuthorizationRequestObject {
         let (return_uri, response_mode) = match (
             redirect_uri,
             response_uri,
-            // OID4VP 1.0 §5.1: `response_mode` is REQUIRED.
+            // OID4VP 1.0 §5.2: `response_mode` is REQUIRED.
             value
                 .get::<ResponseMode>()
                 .context("'response_mode' is required")?

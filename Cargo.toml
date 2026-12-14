@@ -72,6 +72,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.6", features = ["v4", "serde"] }
 
+# Declared so that `cargo test` also runs the unit tests of this example.
+[[example]]
+name = "wallet-conformance-adapter"
+path = "examples/wallet-conformance-adapter/main.rs"
+test = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1.2", features = ["v4", "serde", "js"] }
 

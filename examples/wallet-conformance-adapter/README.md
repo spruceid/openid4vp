@@ -96,9 +96,19 @@ Go to https://demo.certification.openid.net/ and create a new test plan.
 
 ### HAIP profile configuration
 
+Start the adapter with the CA certificate of the verifier it should trust. Without `--trusted-root` it refuses every `x509_hash` request:
+
+```bash
+cargo run --example wallet-conformance-adapter -- \
+  --public-url https://YOUR_NGROK_URL.ngrok-free.app \
+  --trusted-root examples/wallet-conformance-adapter/verifier-ca.pem
+```
+
+[`verifier-ca.pem`](verifier-ca.pem) is the CA that signed the sample `x5c` certificate below. If you use your own signing key, pass the CA that signed its `x5c` certificate instead: a PEM file whose certificate has `basicConstraints` `CA:TRUE` and `keyUsage` `keyCertSign`. Repeat the option to trust several CAs (or set `TRUSTED_ROOTS` to a comma-separated list of files). The adapter doesn't start if a file can't be read or isn't a PEM certificate.
+
 For the `haip` VP profile the variant is `x509_hash` / `request_uri_signed` / `direct_post.jwt`. In a wallet test the conformance suite acts as the **verifier** and signs the request object, so the `client.jwks` signing key MUST carry an `x5c` certificate chain (HAIP Section 5 also requires the leaf to be CA-signed, i.e. not self-signed). The default sample key above has no `x5c`, which fails with `SetClientIdToX509Hash: ... the signing key in the client jwks ... doesn't have an x5c entry`.
 
-Use this config instead (the key below is a CA-signed leaf; the CA is given afterwards as the wallet's trust anchor):
+Use this config instead (the `x5c` certificate below is signed by `verifier-ca.pem`):
 
 ```json
 {
@@ -142,7 +152,7 @@ Use this config instead (the key below is a CA-signed leaf; the CA is given afte
           "use": "sig",
           "alg": "ES256",
           "x5c": [
-            "MIIB1jCCAXugAwIBAgIUVjuNa1Q/Su/k4mVVls7wowAhbyEwCgYIKoZIzj0EAwIwTTELMAkGA1UEBhMCQlIxGTAXBgNVBAoMEENvbmZvcm1hbmNlIFRlc3QxIzAhBgNVBAMMGk9JRDRWUCBDb25mb3JtYW5jZSBUZXN0IENBMCAXDTI2MDUyOTE5NTEwOFoYDzIxMjYwNTA1MTk1MTA4WjBCMQswCQYDVQQGEwJCUjEZMBcGA1UECgwQQ29uZm9ybWFuY2UgVGVzdDEYMBYGA1UEAwwPT0lENFZQIFZlcmlmaWVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEk85V0J+TvX4gmMT/C+hOgqZNR3jnk4bNr1aBfmR8vqylvQdBbt3TwGck6uNtf3YDrdkWSyXT/hiPmgEu3PjWt6NCMEAwHQYDVR0OBBYEFL0dHtuSYzXnrFxJA9CGFgJ4yoODMB8GA1UdIwQYMBaAFNnEtUYZ0L6IyEYuLNUz9hf9PCqfMAoGCCqGSM49BAMCA0kAMEYCIQDhdP2g9bw8ySHU3/HS0ls4CnM2WZgdVrMn+kUHmuYCrgIhAKhrIfV/Ag84vlgy30pqlqSs36DWRulHRHCRkKX4ry9+"
+            "MIIB8DCCAZagAwIBAgIRAOLgG0IVLhbQBvf3MZQIXMMwCgYIKoZIzj0EAwIwTTELMAkGA1UEBhMCQlIxGTAXBgNVBAoMEENvbmZvcm1hbmNlIFRlc3QxIzAhBgNVBAMMGk9JRDRWUCBDb25mb3JtYW5jZSBUZXN0IENBMCAXDTI2MTIxNDE4MzMxNFoYDzIxMjYxMTIwMTgzMzE0WjBCMQswCQYDVQQGEwJCUjEZMBcGA1UECgwQQ29uZm9ybWFuY2UgVGVzdDEYMBYGA1UEAwwPT0lENFZQIFZlcmlmaWVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEk85V0J+TvX4gmMT/C+hOgqZNR3jnk4bNr1aBfmR8vqylvQdBbt3TwGck6uNtf3YDrdkWSyXT/hiPmgEu3PjWt6NgMF4wDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwHQYDVR0OBBYEFL0dHtuSYzXnrFxJA9CGFgJ4yoODMB8GA1UdIwQYMBaAFLL4DLHiQ8lsVgiIfS3IKFQA87KxMAoGCCqGSM49BAMCA0gAMEUCIH6S0gDGYqDMHkvv40TncxtGYcOUemSKhVPHnP93CnB3AiEArcWwG1y9EwrG+iDWYc6gq0nz9DYAcdE03mvwL/mNPaI="
           ]
         }
       ]
@@ -157,7 +167,7 @@ Use this config instead (the key below is a CA-signed leaf; the CA is given afte
 
 The `credential` block is a top-level key (sibling of `server` and `client`), placed last before the closing brace. Both PEMs are JSON strings, so the newlines are escaped as `\n`.
 
-> **Note:** `trust_anchor_pem` is the **issuer CA** — the suite uses it to verify the SD-JWT VC the wallet presents. The wallet adapter uses a fixed (hardcoded) issuer key/CA, so the PEM above is the real value and works as-is (it is also printed on startup). The same CA is reused for `status_list_trust_anchor_pem`. The `x5c` inside `client.jwks` is unrelated — that is the _verifier's_ request-signing certificate, used by the suite to sign the request object.
+> **Note:** `trust_anchor_pem` is the **issuer CA** — the suite uses it to verify the SD-JWT VC the wallet presents. The wallet adapter uses a fixed (hardcoded) issuer key/CA, so the PEM above is the real value and works as-is (it is also printed on startup). The same CA is reused for `status_list_trust_anchor_pem`. The `x5c` inside `client.jwks` is unrelated — that is the _verifier's_ request-signing certificate, used by the suite to sign the request object. Its CA goes to the adapter with `--trusted-root`, not into this configuration.
 
 ### Running Tests
 

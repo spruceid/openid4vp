@@ -31,8 +31,9 @@ use openid4vp::wallet::Wallet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, error, info, instrument, warn};
+use x509_cert::Certificate;
 
-use crate::server::AppState;
+use crate::{config::Config, server::AppState};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthorizationParams {
@@ -132,7 +133,7 @@ async fn process_authorization_request(state: AppState, params: AuthorizationPar
         };
 
     // 3. Resolve and verify the request.
-    let wallet = match ConformanceWallet::new(state.config.authorization_endpoint.clone()) {
+    let wallet = match ConformanceWallet::new(&state.config) {
         Ok(w) => w,
         Err(e) => {
             error!("Failed to build wallet for verification: {}", e);
@@ -544,13 +545,15 @@ async fn submit_direct_post_jwt(
 struct ConformanceWallet {
     metadata: WalletMetadata,
     http_client: ReqwestClient,
+    trusted_roots: Vec<Certificate>,
 }
 
 impl ConformanceWallet {
-    fn new(authorization_endpoint: url::Url) -> anyhow::Result<Self> {
+    fn new(config: &Config) -> anyhow::Result<Self> {
         Ok(Self {
-            metadata: build_verification_metadata(authorization_endpoint),
+            metadata: build_verification_metadata(config.authorization_endpoint.clone()),
             http_client: ReqwestClient::new()?,
+            trusted_roots: config.trusted_roots.clone(),
         })
     }
 }
@@ -558,14 +561,20 @@ impl ConformanceWallet {
 #[async_trait]
 impl RequestVerifier for ConformanceWallet {
     /// `x509_hash` (HAIP): verify the request object signature against the `x5c`
-    /// leaf and that `client_id == x509_hash:<sha256(leaf)>`.
+    /// leaf, that `client_id == x509_hash:<sha256(leaf)>`, and that the chain leads
+    /// to one of the configured trusted roots.
     async fn x509_hash(
         &self,
         decoded_request: &AuthorizationRequestObject,
         request_jwt: Option<String>,
     ) -> anyhow::Result<()> {
         let jwt = request_jwt.context("x509_hash request object must be a signed JWT")?;
-        x509_hash::validate::<P256Verifier>(self.metadata(), decoded_request, jwt, None)
+        x509_hash::validate::<P256Verifier>(
+            self.metadata(),
+            decoded_request,
+            jwt,
+            Some(&self.trusted_roots),
+        )
     }
 
     /// `redirect_uri` (unsigned base profile): nothing to verify here; the
@@ -666,4 +675,102 @@ fn error_response(
     };
 
     (status, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use openid4vp::core::authorization_request::verification::x509::{
+        UntrustedCertificate, X509VerificationError,
+    };
+    use p256::{
+        ecdsa::{signature::Signer, Signature, SigningKey},
+        pkcs8::DecodePrivateKey,
+    };
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use x509_cert::der::Decode;
+
+    fn new_ca() -> (rcgen::Certificate, KeyPair) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    /// An `/authorize` URL with an `x509_hash` request signed by a certificate that `ca` issued.
+    fn x509_hash_request(config: &Config, ca: &rcgen::Certificate, ca_key: &KeyPair) -> url::Url {
+        let key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["verifier.example".into()])
+            .unwrap()
+            .signed_by(&key, ca, ca_key)
+            .unwrap();
+        let client_id = format!(
+            "x509_hash:{}",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(leaf.der()))
+        );
+        let header = json!({
+        "alg": "ES256",
+        "typ": "oauth-authz-req+jwt",
+        "x5c": [STANDARD.encode(leaf.der())],
+        });
+        let claims = json!({
+            "client_id": client_id,
+            "response_type": "vp_token",
+            "response_mode": "direct_post",
+            "response_uri": "https://verifier.example/response",
+            "nonce": "nonce",
+        });
+        let payload = [header, claims]
+            .map(|part| URL_SAFE_NO_PAD.encode(part.to_string()))
+            .join(".");
+        let signature: Signature = SigningKey::from_pkcs8_der(&key.serialize_der())
+            .unwrap()
+            .sign(payload.as_bytes());
+        let request = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+
+        let mut url = config.authorization_endpoint.clone();
+        url.query_pairs_mut()
+            .append_pair("client_id", &client_id)
+            .append_pair("request", &request);
+        url
+    }
+
+    #[tokio::test]
+    async fn x509_hash_request_needs_a_configured_trusted_root() {
+        let (ca, ca_key) = new_ca();
+        let (other_ca, _) = new_ca();
+        let root = |cert: &rcgen::Certificate| Certificate::from_der(cert.der()).unwrap();
+        let mut config = Config::default();
+        let url = x509_hash_request(&config, &ca, &ca_key);
+
+        for (trusted_roots, expected) in [
+            (vec![root(&ca)], None),
+            (vec![root(&other_ca), root(&ca)], None),
+            (vec![], Some(X509VerificationError::NoTrustedRoots)),
+            (
+                vec![root(&other_ca)],
+                Some(X509VerificationError::NoValidTrustedRoot),
+            ),
+        ] {
+            config.trusted_roots = trusted_roots;
+            let wallet = ConformanceWallet::new(&config).unwrap();
+            let result =
+                AuthorizationRequest::from_url(url.clone(), &config.authorization_endpoint)
+                    .unwrap()
+                    .validate(&wallet)
+                    .await;
+            let chain_error = result.err().map(|error| {
+                error
+                    .downcast_ref::<UntrustedCertificate>()
+                    .unwrap_or_else(|| panic!("{error:#}"))
+                    .chain_error
+                    .clone()
+            });
+            assert_eq!(chain_error, expected);
+        }
+    }
 }

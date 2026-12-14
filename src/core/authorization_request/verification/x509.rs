@@ -6,7 +6,7 @@ use const_oid::db::rfc5912::{
 };
 use serde_json::{Map, Value as Json};
 use time::OffsetDateTime;
-use tracing::{debug, warn};
+use tracing::debug;
 use x509_cert::{
     der::{referenced::OwnedToRef, Decode, Encode},
     ext::pkix::{BasicConstraints, KeyUsage},
@@ -20,7 +20,7 @@ use crate::core::{
 
 use super::verifier::{P256Verifier, P384Verifier, RsaVerifier, Verifier};
 
-#[derive(Debug, thiserror::Error, PartialEq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq)]
 pub enum X509VerificationError {
     #[error("distinguished names do not match")]
     DnMismatch,
@@ -52,6 +52,32 @@ pub enum X509VerificationError {
     SignatureVerificationFailed,
     #[error("{reason}")]
     BadRequest { reason: String },
+}
+
+/// The error of an X.509 Client Identifier Prefix request that is rejected because its
+/// certificate does not chain to a trusted root.
+///
+/// `x509_san::validate` and `x509_hash::validate` return it inside an [`anyhow::Error`]. Use
+/// `downcast_ref::<UntrustedCertificate>()` to tell an untrusted verifier from a malformed or
+/// wrongly signed request.
+#[derive(Debug, Clone, thiserror::Error, PartialEq)]
+#[error("{message}")]
+pub struct UntrustedCertificate {
+    message: String,
+    /// Why the chain is not trusted, for example [`X509VerificationError::NoTrustedRoots`] or
+    /// [`X509VerificationError::Expired`]. `message` already contains its text, so it is not
+    /// repeated as the error's `source()`.
+    pub chain_error: X509VerificationError,
+}
+
+impl UntrustedCertificate {
+    /// `context` says what was rejected. The error reads `{context}: {chain_error}`.
+    pub(super) fn new(context: &str, chain_error: X509VerificationError) -> Self {
+        Self {
+            message: format!("{context}: {chain_error}"),
+            chain_error,
+        }
+    }
 }
 
 /// Shared functionality from x509_san.rs and x509_hash.rs to check whether the JWT header contains an `x5c` array and valid `alg`
@@ -121,8 +147,9 @@ pub enum X509Trust {
     /// authenticated.
     TrustedChain,
     /// The chain does not lead to a trusted root, or no roots are configured. The request was
-    /// accepted only because its response goes to the host the certificate names (OID4VP 1.0
-    /// §5.9.3), so the verifier's identity is not authenticated and must not be shown as such.
+    /// accepted only because its response goes to the host the certificate names, so the
+    /// verifier's identity is not authenticated and must not be shown as such. Accepting it is
+    /// this crate's policy: OID4VP 1.0 §5.9.3 requires the Wallet to validate the trust chain.
     Untrusted,
 }
 
@@ -155,7 +182,7 @@ pub fn validate_chain(
     let trusted_roots = match trusted_roots {
         Some(roots) if !roots.is_empty() => roots,
         _ => {
-            warn!("No trusted roots provided: the 'x5c' chain cannot be trusted");
+            debug!("No trusted roots provided: the 'x5c' chain cannot be trusted");
             return Err(X509VerificationError::NoTrustedRoots);
         }
     };
