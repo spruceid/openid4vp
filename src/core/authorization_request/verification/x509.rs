@@ -6,7 +6,7 @@ use const_oid::db::rfc5912::{
 };
 use serde_json::{Map, Value as Json};
 use time::OffsetDateTime;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use x509_cert::{
     der::{referenced::OwnedToRef, Decode, Encode},
     ext::pkix::{BasicConstraints, KeyUsage},
@@ -46,6 +46,8 @@ pub enum X509VerificationError {
     LeafNotAuthorizedToSign,
     #[error("no trusted root is a valid issuer of the certificate chain")]
     NoValidTrustedRoot,
+    #[error("no trusted roots are configured")]
+    NoTrustedRoots,
     #[error("request signature could not be verified")]
     SignatureVerificationFailed,
     #[error("{reason}")]
@@ -112,46 +114,84 @@ pub fn get_header_certificate(
     Ok((chain, alg))
 }
 
-/// Ensure certificate chain is anchored with trusted root and each certificate signature is valid
+/// Whether the `x5c` chain of an X.509 Client Identifier Prefix request leads to a trusted root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X509Trust {
+    /// The chain was validated to one of the trusted roots: the certificate's identity is
+    /// authenticated.
+    TrustedChain,
+    /// The chain does not lead to a trusted root, or no roots are configured. The request was
+    /// accepted only because its response goes to the host the certificate names (OID4VP 1.0
+    /// §5.9.3), so the verifier's identity is not authenticated and must not be shown as such.
+    Untrusted,
+}
+
+/// Ensure the certificate chain is anchored in a trusted root, each certificate signature in it
+/// is valid, and the request JWT is signed by the leaf.
+///
+/// `None` and an empty slice both mean that no root is trusted: every chain is rejected.
 pub fn validate_chain_and_signature<V: Verifier>(
     chain: &[Certificate],
     trusted_roots: Option<&[Certificate]>,
     alg: String,
     request_jwt: String,
 ) -> Result<(), X509VerificationError> {
+    validate_chain(chain, trusted_roots)?;
+    validate_signature::<V>(chain, alg, request_jwt)
+}
+
+/// Ensure the certificate chain is anchored in a trusted root and each certificate signature in
+/// it is valid.
+///
+/// `None` and an empty slice both mean that no root is trusted: every chain is rejected with
+/// [`X509VerificationError::NoTrustedRoots`].
+pub fn validate_chain(
+    chain: &[Certificate],
+    trusted_roots: Option<&[Certificate]>,
+) -> Result<(), X509VerificationError> {
+    let top = chain.last().ok_or(X509VerificationError::BadRequest {
+        reason: ("'x5c' certificate chain was empty".to_string()),
+    })?;
+    let trusted_roots = match trusted_roots {
+        Some(roots) if !roots.is_empty() => roots,
+        _ => {
+            warn!("No trusted roots provided: the 'x5c' chain cannot be trusted");
+            return Err(X509VerificationError::NoTrustedRoots);
+        }
+    };
+
+    let mut chain_refs: Vec<&Certificate> = chain.iter().collect();
+    // Check if last provided certificate is a root
+    let self_signed = top.tbs_certificate.issuer == top.tbs_certificate.subject;
+    let is_ca = is_ca(top);
+
+    if self_signed && is_ca {
+        // Last certificate is a self-signed CA, so it must be a trusted root to be valid
+        if !trusted_roots.iter().any(|root| root == top) {
+            return Err(X509VerificationError::UntrustedRoot);
+        }
+    } else {
+        // The chain has no root, append the first trusted root that is a valid issuer of the top certificate.
+        let root = trusted_roots
+            .iter()
+            .find(|&root| validate_chain_steps(top, root).is_ok())
+            .ok_or(X509VerificationError::NoValidTrustedRoot)?;
+        chain_refs.push(root);
+    }
+
+    validate_full_chain(&chain_refs)
+}
+
+/// Ensure the request JWT is signed by the leaf certificate of the chain, and that the leaf may
+/// sign. This says nothing about who the leaf belongs to: see [`validate_chain`].
+pub fn validate_signature<V: Verifier>(
+    chain: &[Certificate],
+    alg: String,
+    request_jwt: String,
+) -> Result<(), X509VerificationError> {
     let leaf_cert = chain.first().ok_or(X509VerificationError::BadRequest {
         reason: ("'x5c' certificate chain was empty".to_string()),
     })?;
-
-    if let Some(trusted_roots) = trusted_roots {
-        // If trusted_roots is an empty array, any 'x5c' chain will be rejected, as no root can be trusted
-        if trusted_roots.is_empty() {
-            warn!("No trusted roots provided (trusted_roots is empty)")
-        }
-        let mut chain_refs: Vec<&Certificate> = chain.iter().collect();
-        // Check if last provided certificate is a root
-        let top = chain.last().expect("chain is non-empty");
-        let self_signed = top.tbs_certificate.issuer == top.tbs_certificate.subject;
-        let is_ca = is_ca(top);
-
-        if self_signed && is_ca {
-            // Last certificate is a self-signed CA, so it must be a trusted root to be valid
-            if !trusted_roots.iter().any(|root| root == top) {
-                return Err(X509VerificationError::UntrustedRoot);
-            }
-        } else {
-            // The chain has no root, append the first trusted root that is a valid issuer of the top certificate.
-            let root = trusted_roots
-                .iter()
-                .find(|&root| validate_chain_steps(top, root).is_ok())
-                .ok_or(X509VerificationError::NoValidTrustedRoot)?;
-            chain_refs.push(root);
-        }
-
-        validate_full_chain(&chain_refs)?;
-    } else {
-        info!("No trusted roots provided (trusted_roots is None)")
-    }
 
     // A leaf certificate should have the digitalSignature bit asserted (RFC 5280 §4.2.1.3) in order to verify request object signatures
     if let Some((_crit, ku)) = leaf_cert.tbs_certificate.get::<KeyUsage>().ok().flatten() {
@@ -439,17 +479,43 @@ mod tests {
     }
 
     #[test]
-    fn no_trusted_roots_success_es256() {
-        // Test if signature validation completes without trusted roots provided (None)
+    fn x5c_needs_padded_base64() {
+        // A certificate whose DER length is not a multiple of 3, so its base64 form is padded
+        let leaf =
+            std::iter::repeat_with(|| self_signed_cert(&rcgen::PKCS_ECDSA_P256_SHA256, "leaf"))
+                .find(|leaf| leaf.cert.to_der().unwrap().len() % 3 != 0)
+                .unwrap();
+        let der = leaf.cert.to_der().unwrap();
+        let jwt = make_jwt(
+            json!({ "alg": "ES256", "x5c": [BASE64_STANDARD.encode(&der)] }),
+            &leaf.key,
+        );
+        get_header_certificate(&wallet(), &jwt).unwrap();
+
+        let jwt = make_jwt(
+            json!({ "alg": "ES256", "x5c": [BASE64_STANDARD_NO_PAD.encode(&der)] }),
+            &leaf.key,
+        );
+        let error = get_header_certificate(&wallet(), &jwt).unwrap_err();
+        assert!(error.to_string().contains("not valid base64"), "{error}");
+    }
+
+    #[test]
+    fn no_trusted_roots_rejected() {
+        // With no roots configured, no chain is trusted, but the signature check alone passes
         let leaf = self_signed_cert(&rcgen::PKCS_ECDSA_P256_SHA256, "leaf");
         let jwt = make_jwt(x5c_header("ES256", &[&leaf.cert]), &leaf.key);
-        validate_chain_and_signature::<P256Verifier>(
-            &[leaf.cert.clone()],
-            None,
-            "ES256".into(),
-            jwt,
-        )
-        .unwrap();
+        assert_eq!(
+            validate_chain_and_signature::<P256Verifier>(
+                std::slice::from_ref(&leaf.cert),
+                None,
+                "ES256".into(),
+                jwt.clone(),
+            ),
+            Err(X509VerificationError::NoTrustedRoots)
+        );
+        validate_signature::<P256Verifier>(std::slice::from_ref(&leaf.cert), "ES256".into(), jwt)
+            .unwrap();
     }
 
     #[test]
@@ -458,13 +524,14 @@ mod tests {
         let leaf = self_signed_cert(&rcgen::PKCS_ECDSA_P256_SHA256, "cert");
         let other = self_signed_cert(&rcgen::PKCS_ECDSA_P256_SHA256, "cert");
         let jwt = make_jwt(x5c_header("ES256", &[&leaf.cert]), &other.key);
-        assert!(validate_chain_and_signature::<P256Verifier>(
-            &[leaf.cert.clone()],
-            None,
-            "ES256".into(),
-            jwt,
-        )
-        .is_err());
+        assert_eq!(
+            validate_signature::<P256Verifier>(
+                std::slice::from_ref(&leaf.cert),
+                "ES256".into(),
+                jwt
+            ),
+            Err(X509VerificationError::SignatureVerificationFailed)
+        );
     }
 
     #[test]
@@ -523,18 +590,18 @@ mod tests {
 
     #[test]
     fn empty_trusted_roots_rejected() {
-        // Test if signature validation completes without trusted roots provided (empty slice)
+        // An empty list of roots trusts nothing, like `None`
         let leaf = self_signed_cert(&rcgen::PKCS_ECDSA_P384_SHA384, "leaf");
         let jwt = make_jwt(x5c_header("ES384", &[&leaf.cert]), &leaf.key);
-        assert!(validate_chain_and_signature::<P384Verifier>(
-            &[leaf.cert.clone()],
-            Some(&[]),
-            "ES384".into(),
-            jwt,
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("root is not in the trusted roots list"));
+        assert_eq!(
+            validate_chain_and_signature::<P384Verifier>(
+                std::slice::from_ref(&leaf.cert),
+                Some(&[]),
+                "ES384".into(),
+                jwt,
+            ),
+            Err(X509VerificationError::NoTrustedRoots)
+        );
     }
 
     #[test]
@@ -694,14 +761,9 @@ mod tests {
         let x509_chain = [&to_x509(&leaf_cert)];
 
         let jwt = make_jwt(x5c_header("ES384", &x509_chain), &key);
-        let err = validate_chain_and_signature::<P384Verifier>(
-            &[x509_chain[0].clone()],
-            None,
-            "ES384".into(),
-            jwt,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = validate_signature::<P384Verifier>(&[x509_chain[0].clone()], "ES384".into(), jwt)
+            .unwrap_err()
+            .to_string();
 
         assert!(err.contains("is not authorized"))
     }

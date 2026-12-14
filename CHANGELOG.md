@@ -127,6 +127,14 @@
   - `ReqwestClient` uses `https_only` in release builds. GET and HEAD requests follow a redirect
     only to a target that passes the check, and other requests follow none: a Response URI
     that answers the Authorization Response with a redirect now fails the submission.
+- **BREAKING**: X.509 Client Identifier Prefixes follow Section 5.9.3 for every `trusted_roots` value
+  - `trusted_roots`: `None` and an empty slice both mean that no root is trusted (`X509VerificationError::NoTrustedRoots`)
+  - An `x509_san_dns` certificate that does not chain to a trusted root is accepted only when the response goes to the host it names (the `response_uri` / `redirect_uri` host, or the host of every `expected_origins` entry over the DC API), and is reported as `X509Trust::Untrusted`
+  - Outside the DC API, an `x509_san_dns` request must use a `response_uri` / `redirect_uri` on the client_id's host even when its chain is trusted; only a client_id listed in `trusted_client_ids`, with a trusted chain, may choose another host. `None` or an empty list exempts no one
+  - An `x509_hash` request is rejected unless its chain leads to a trusted root
+  - `x509_san::validate` returns `Result<X509Trust>`; new `x509::validate_chain` and `x509::validate_signature`
+- **BREAKING**: an `AuthorizationRequestObject` must contain `response_mode` (Section 5.1); parsing one without it fails with "'response_mode' is required"
+- `x5c` entries must be padded base64, as RFC 7515 Section 4.1.6 specifies
 
 ## [0.1.0]
 
