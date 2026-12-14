@@ -169,7 +169,7 @@ fn by_value(url_client_id: Option<&str>, jwt: String) -> AuthorizationRequest {
     }
 }
 
-// --- `redirect_uri` with `direct_post` (Sections 5.1 and 8.2) ---
+// --- `redirect_uri` with `direct_post` (Section 8.2) ---
 
 #[test]
 fn redirect_uri_with_direct_post_still_parses() {

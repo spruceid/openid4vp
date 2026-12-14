@@ -74,6 +74,12 @@ impl AuthorizationRequest {
     /// `direct_post` or `direct_post.jwt` fails with an [InvalidRequest] error, which the
     /// caller can reach with `downcast_ref` and answer at its `response_uri` (Section 8.2).
     ///
+    /// The caller must check that the Response Mode fits how the request arrived: refuse
+    /// `dc_api` and `dc_api.jwt` for a request that did not come through the Digital Credentials
+    /// API. This function does not know the transport. It takes the Response Mode from the
+    /// request, and for those two modes accepts a Request Object without a `client_id` outside it
+    /// (Appendix A.3.2).
+    ///
     /// Custom wallet metadata can be provided, otherwise the default metadata for this profile is used.
     pub async fn validate<W: Wallet + ?Sized>(
         self,
@@ -418,7 +424,8 @@ pub struct InvalidRequest {
 /// Identifier Prefix", and the Request Object `client_id` claim is required (Section 5).
 /// A signed request over the Digital Credentials API carries no `client_id` outside the
 /// Request Object (Appendix A.3.2), so for Response Modes `dc_api` and `dc_api.jwt` a missing
-/// outer `client_id` is accepted.
+/// outer `client_id` is accepted. Callers of [AuthorizationRequest::validate] refuse those modes
+/// outside that API.
 fn check_request_object_client_id(
     request_client_id: Option<&str>,
     request_object: &AuthorizationRequestObject,
