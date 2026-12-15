@@ -1,7 +1,8 @@
 use clap::Parser;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 mod config;
@@ -11,7 +12,7 @@ mod dcql;
 mod engine;
 mod server;
 
-use config::Config;
+use config::{load_trusted_roots, Config};
 use engine::{HeadlessConfig, HeadlessEngine, WalletEngine};
 use server::{create_router, AppState};
 
@@ -29,6 +30,18 @@ struct Cli {
     /// Set this when using ngrok/cloudflared to expose the adapter.
     #[arg(long, env = "PUBLIC_URL")]
     public_url: Option<String>,
+
+    /// PEM file with the CA certificate that signs the verifier's `x5c` certificate
+    ///
+    /// Needed for the HAIP profile: an `x509_hash` request is refused unless its chain leads to
+    /// one of these. Can be repeated, and a file can hold several certificates.
+    #[arg(
+        long = "trusted-root",
+        env = "TRUSTED_ROOTS",
+        value_name = "PEM_FILE",
+        value_delimiter = ','
+    )]
+    trusted_roots: Vec<PathBuf>,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, default_value = "info", env = "RUST_LOG")]
@@ -56,12 +69,21 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| format!("http://{}:{}", cli.host, cli.port));
 
+    let mut trusted_roots = Vec::new();
+    for path in &cli.trusted_roots {
+        trusted_roots.extend(load_trusted_roots(path)?);
+    }
+    if trusted_roots.is_empty() {
+        warn!("No --trusted-root given: x509_hash requests (HAIP) will be refused");
+    }
+
     // Create configuration
     let config = Config {
         authorization_endpoint: format!("{}/authorize", public_url).parse()?,
         public_url: public_url.parse()?,
         port: cli.port,
         host: cli.host.clone(),
+        trusted_roots,
     };
 
     // Create headless engine
@@ -120,6 +142,10 @@ fn print_startup_banner(config: &Config, credentials_count: usize) {
         config.authorization_endpoint.as_str()
     );
     println!("║  Mock Credentials:     {:<40} ║", credentials_count);
+    println!(
+        "║  Trusted Roots:        {:<40} ║",
+        config.trusted_roots.len()
+    );
     println!("║                                                                  ║");
     println!("╠══════════════════════════════════════════════════════════════════╣");
     println!("║  Endpoints:                                                      ║");
