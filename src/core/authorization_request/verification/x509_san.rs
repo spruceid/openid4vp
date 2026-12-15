@@ -30,7 +30,7 @@ use super::verifier::Verifier;
 /// 1. The JWT header contains an `x5c` array with at least one certificate
 /// 2. A DNS Subject Alternative Name of the leaf certificate matches the client_id
 /// 3. The JWT signature is valid using the leaf certificate's public key
-/// 4. The certificate chain leads to one of `trusted_roots`
+/// 4. The certificate chain is valid ([`validate_chain`]) and leads to one of `trusted_roots`
 /// 5. The response goes to the host the certificate names:
 ///    - outside the DC API, the FQDN of the `response_uri` / `redirect_uri` must equal the
 ///      client_id, unless the chain is trusted and the client_id is in `trusted_client_ids`
@@ -39,11 +39,17 @@ use super::verifier::Verifier;
 ///      unless the chain is trusted. The caller must also check that the calling origin is one of
 ///      `expected_origins` (OID4VP 1.0 Appendix A), as it must for any signed DC API request.
 ///
-/// A request that fails only check 4 (no roots, an unknown root, or an expired or otherwise
-/// invalid certificate in the chain) is accepted as [`X509Trust::Untrusted`], because its response
-/// still goes to the host it names. This is a policy of this crate: OID4VP 1.0 §5.9.3 requires the
-/// Wallet to validate the trust chain, so a Wallet that applies it strictly must reject that
-/// result. A request that fails both 4 and 5 is rejected with [`UntrustedCertificate`].
+/// A request whose chain is sound but not anchored (no roots, or no trusted root issued it: see
+/// [`X509VerificationError::is_unanchored`](super::x509::X509VerificationError::is_unanchored))
+/// is accepted as [`X509Trust::Untrusted`] if it passes check 5, because its response still goes
+/// to the host it names. This is a policy of this crate: OID4VP 1.0 §5.9.3 requires the Wallet to
+/// validate the trust chain, so a Wallet that applies it strictly must reject that result. Such a
+/// request that fails check 5 is rejected with [`UntrustedCertificate`].
+///
+/// A chain that is not sound (an expired or not yet valid certificate, a bad signature, an
+/// issuer that is not a CA, a violated path length or name constraint, an unsupported critical
+/// extension or algorithm) is rejected with [`UntrustedCertificate`] whatever the host, with or
+/// without trusted roots, and over the DC API too.
 ///
 /// # Arguments
 ///
@@ -102,7 +108,15 @@ pub fn validate<V: Verifier>(
     }
 
     validate_signature::<V>(&chain, alg, request_jwt)?;
-    let chain_error = validate_chain(&chain, trusted_roots).err();
+    // Only a sound chain that nothing configured vouches for may use the host rule below
+    let chain_error = match validate_chain(&chain, trusted_roots) {
+        Ok(()) => None,
+        Err(chain_error) if chain_error.is_unanchored() => Some(chain_error),
+        Err(chain_error) => bail!(UntrustedCertificate::new(
+            "the x509_san_dns certificate chain is not valid",
+            chain_error
+        )),
+    };
 
     let is_dc = matches!(
         request_object.response_mode(),
@@ -641,22 +655,19 @@ mod tests {
     }
 
     #[test]
-    fn expired_certificate_under_a_trusted_root_is_untrusted() {
+    fn expired_certificate_under_a_trusted_root_is_refused() {
         let (root, leaf, key) = expired_leaf("leaf.example");
-        let validate = |uri| {
-            validate_claims(
-                direct_post_claims(uri),
-                &[&leaf],
-                &key,
-                Some(std::slice::from_ref(&root)),
-            )
-        };
-        let trust = validate("https://leaf.example/response").unwrap();
-        assert_eq!(trust, X509Trust::Untrusted);
-
-        let error = validate("https://other.example/response").unwrap_err();
-        let untrusted = error.downcast_ref::<UntrustedCertificate>().unwrap();
-        assert_eq!(untrusted.chain_error, X509VerificationError::Expired);
+        for roots in [None, Some(std::slice::from_ref(&root))] {
+            for uri in [
+                "https://leaf.example/response",
+                "https://other.example/response",
+            ] {
+                let error =
+                    validate_claims(direct_post_claims(uri), &[&leaf], &key, roots).unwrap_err();
+                let untrusted = error.downcast_ref::<UntrustedCertificate>().unwrap();
+                assert_eq!(untrusted.chain_error, X509VerificationError::Expired);
+            }
+        }
     }
 
     #[test]

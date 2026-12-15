@@ -4,16 +4,37 @@ use base64::{
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
     prelude::*,
 };
-use const_oid::db::rfc5912::{
-    ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, SHA_256_WITH_RSA_ENCRYPTION,
-    SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION,
+use const_oid::{
+    db::{
+        rfc3280::EMAIL_ADDRESS,
+        rfc5280::{
+            ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES,
+            ID_CE_EXT_KEY_USAGE, ID_CE_INHIBIT_ANY_POLICY, ID_CE_KEY_USAGE, ID_CE_NAME_CONSTRAINTS,
+            ID_CE_POLICY_CONSTRAINTS, ID_CE_SUBJECT_ALT_NAME, ID_CE_SUBJECT_KEY_IDENTIFIER,
+        },
+        rfc5912::{
+            ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, ECDSA_WITH_SHA_512, SECP_256_R_1, SECP_384_R_1,
+            SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION,
+        },
+    },
+    AssociatedOid,
 };
 use serde_json::{Map, Value as Json};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use time::OffsetDateTime;
 use tracing::debug;
 use x509_cert::{
+    attr::AttributeTypeAndValue,
     der::{referenced::OwnedToRef, Decode, Encode},
-    ext::pkix::{BasicConstraints, KeyUsage},
+    ext::pkix::{
+        constraints::name::GeneralSubtree,
+        name::{DirectoryString, GeneralName},
+        AuthorityKeyIdentifier, BasicConstraints, CertificatePolicies, ExtendedKeyUsage,
+        InhibitAnyPolicy, KeyUsage, NameConstraints, PolicyConstraints, SubjectAltName,
+        SubjectKeyIdentifier,
+    },
+    name::Name,
+    spki::SubjectPublicKeyInfoRef,
     Certificate,
 };
 
@@ -22,7 +43,7 @@ use crate::core::{
     object::ParsingErrorContext,
 };
 
-use super::verifier::{P256Verifier, P384Verifier, RsaVerifier, Verifier};
+use super::verifier::{RsaVerifier, Verifier};
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq)]
 pub enum X509VerificationError {
@@ -56,6 +77,32 @@ pub enum X509VerificationError {
     SignatureVerificationFailed,
     #[error("{reason}")]
     BadRequest { reason: String },
+    #[error("certificate has an unsupported critical extension: {oid}")]
+    UnsupportedCriticalExtension { oid: String },
+    #[error("certificate extension {oid} is malformed: {reason}")]
+    MalformedExtension { oid: String, reason: String },
+    #[error("certificate name {name} is not allowed by the name constraints of an issuing CA")]
+    NameConstraintViolation { name: String },
+    #[error("certificate path requires an explicit certificate policy, which is not supported")]
+    ExplicitPolicyRequired,
+}
+
+impl X509VerificationError {
+    /// Whether the chain is sound but nothing configured vouches for it: no trusted roots are
+    /// configured ([`NoTrustedRoots`](Self::NoTrustedRoots)), the chain ends in a self-signed
+    /// root that is not trusted ([`UntrustedRoot`](Self::UntrustedRoot)), or no trusted root
+    /// claims to have issued its top certificate
+    /// ([`NoValidTrustedRoot`](Self::NoValidTrustedRoot)).
+    ///
+    /// Every other error of [`validate_chain`] means that the chain itself is broken (an
+    /// expired certificate, a bad signature, a violated constraint, an unsupported algorithm or
+    /// critical extension), whether or not a root is configured.
+    pub fn is_unanchored(&self) -> bool {
+        matches!(
+            self,
+            Self::NoTrustedRoots | Self::UntrustedRoot | Self::NoValidTrustedRoot
+        )
+    }
 }
 
 /// Decodes `x5c` entries with or without `=` padding. RFC 7515 §4.1.6 calls for padded base64;
@@ -156,12 +203,16 @@ pub fn get_header_certificate(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum X509Trust {
     /// The chain was validated to one of the trusted roots: the certificate's identity is
-    /// authenticated.
+    /// authenticated. See [`validate_chain`] for what is checked.
+    ///
+    /// Not checked: revocation (no CRL or OCSP lookup), and the leaf's extendedKeyUsage, because
+    /// OID4VP 1.0 defines no extended key usage for verifiers.
     TrustedChain,
-    /// The chain does not lead to a trusted root, or no roots are configured. The request was
-    /// accepted only because its response goes to the host the certificate names, so the
-    /// verifier's identity is not authenticated and must not be shown as such. Accepting it is
-    /// this crate's policy: OID4VP 1.0 §5.9.3 requires the Wallet to validate the trust chain.
+    /// The chain is sound but does not lead to a trusted root, or no roots are configured (see
+    /// [`X509VerificationError::is_unanchored`]). The request was accepted only because its
+    /// response goes to the host the certificate names, so the verifier's identity is not
+    /// authenticated and must not be shown as such. Accepting it is this crate's policy: OID4VP
+    /// 1.0 §5.9.3 requires the Wallet to validate the trust chain.
     Untrusted,
 }
 
@@ -179,11 +230,36 @@ pub fn validate_chain_and_signature<V: Verifier>(
     validate_signature::<V>(chain, alg, request_jwt)
 }
 
-/// Ensure the certificate chain is anchored in a trusted root and each certificate signature in
-/// it is valid.
+/// Validate the certificate chain (leaf first) and ensure it is anchored in a trusted root.
 ///
-/// `None` and an empty slice both mean that no root is trusted: every chain is rejected with
-/// [`X509VerificationError::NoTrustedRoots`].
+/// The `x5c` certificates are checked first, with or without trusted roots (RFC 5280 §6.1):
+/// - every certificate: no unsupported critical extension, no duplicate or malformed extension
+///   that this function processes;
+/// - the leaf's validity period, then each link: the issuer's name and signature, that the
+///   issuer is a CA allowed to sign certificates (basicConstraints, keyUsage) and within its
+///   validity period;
+/// - the pathLenConstraint and the nameConstraints of every CA above each certificate.
+///
+/// Then the anchor: the top certificate is a trusted root, or is issued by one. A trusted root
+/// that names the top certificate's issuer is checked like any other link, its nameConstraints
+/// and pathLenConstraint included; any of several roots with the same name may anchor the chain.
+///
+/// Errors for which [`X509VerificationError::is_unanchored`] is true say only that no trusted
+/// root vouches for a chain that is otherwise sound. `None` and an empty slice both mean that no
+/// root is trusted: a sound chain is then rejected with [`X509VerificationError::NoTrustedRoots`].
+///
+/// Supported certificate signatures: ECDSA on P-256 or P-384 with SHA-256, SHA-384 or SHA-512,
+/// and RSA PKCS #1 v1.5 with SHA-256, SHA-384 or SHA-512. Any other algorithm rejects the chain
+/// with [`X509VerificationError::UnsupportedAlgorithm`].
+///
+/// Critical extensions that are understood: basicConstraints, keyUsage, nameConstraints,
+/// subjectAltName, subjectKeyIdentifier, authorityKeyIdentifier, extKeyUsage (not enforced),
+/// certificatePolicies and inhibitAnyPolicy (no policy is required, so they cannot fail the
+/// path), and policyConstraints without requireExplicitPolicy. Name constraints are processed for
+/// dNSName, directoryName and uniformResourceIdentifier; a constraint on another name type
+/// rejects a certificate that has a name of that type. directoryName values are compared without
+/// case and with spaces folded, not with the full RFC 4518 preparation. extKeyUsage is not
+/// enforced in CA certificates either. Revocation is not checked.
 pub fn validate_chain(
     chain: &[Certificate],
     trusted_roots: Option<&[Certificate]>,
@@ -191,6 +267,12 @@ pub fn validate_chain(
     let top = chain.last().ok_or(X509VerificationError::BadRequest {
         reason: ("'x5c' certificate chain was empty".to_string()),
     })?;
+    let x5c: Vec<&Certificate> = chain.iter().collect();
+    for certificate in &x5c {
+        check_extensions(certificate)?;
+    }
+    validate_full_chain(&x5c)?;
+
     let trusted_roots = match trusted_roots {
         Some(roots) if !roots.is_empty() => roots,
         _ => {
@@ -199,26 +281,86 @@ pub fn validate_chain(
         }
     };
 
-    let mut chain_refs: Vec<&Certificate> = chain.iter().collect();
-    // Check if last provided certificate is a root
-    let self_signed = top.tbs_certificate.issuer == top.tbs_certificate.subject;
-    let is_ca = is_ca(top);
-
-    if self_signed && is_ca {
-        // Last certificate is a self-signed CA, so it must be a trusted root to be valid
-        if !trusted_roots.iter().any(|root| root == top) {
-            return Err(X509VerificationError::UntrustedRoot);
+    if is_self_issued(top) {
+        let top_is_ca = is_ca(top)?;
+        if top_is_ca && trusted_roots.contains(top) {
+            return Ok(());
         }
-    } else {
-        // The chain has no root, append the first trusted root that is a valid issuer of the top certificate.
-        let root = trusted_roots
+        // A self-issued certificate is normally signed by its own key, so a trusted root with
+        // the same name whose key did not sign it says nothing about the chain. One whose key
+        // did (a CA key rollover) must anchor it: if the path then fails, report why.
+        let mut first_error = None;
+        for root in trusted_roots
             .iter()
-            .find(|&root| validate_chain_steps(top, root).is_ok())
-            .ok_or(X509VerificationError::NoValidTrustedRoot)?;
-        chain_refs.push(root);
+            .filter(|root| root.tbs_certificate.subject == top.tbs_certificate.issuer)
+            .filter(|root| verify_issuer_signature(root, top).is_ok())
+        {
+            match anchor_chain(&x5c, root) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        return Err(if top_is_ca {
+            X509VerificationError::UntrustedRoot
+        } else {
+            X509VerificationError::NoValidTrustedRoot
+        });
     }
 
-    validate_full_chain(&chain_refs)
+    // A trusted root that names the top certificate's issuer must anchor the chain: if none of
+    // them does, report why rather than treating the chain as unanchored.
+    let mut first_error = None;
+    for root in trusted_roots
+        .iter()
+        .filter(|root| may_have_issued(root, top))
+    {
+        match anchor_chain(&x5c, root) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                debug!(
+                    "trusted root {} does not anchor the chain: {error}",
+                    root.tbs_certificate.subject
+                );
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or(X509VerificationError::NoValidTrustedRoot))
+}
+
+/// Whether `root` may be the issuer of `certificate`: its subject is the certificate's issuer,
+/// and their key identifiers, when both are present, are the same.
+fn may_have_issued(root: &Certificate, certificate: &Certificate) -> bool {
+    if root.tbs_certificate.subject != certificate.tbs_certificate.issuer {
+        return false;
+    }
+    let authority_key_id = extension::<AuthorityKeyIdentifier>(certificate)
+        .ok()
+        .flatten()
+        .and_then(|aki| aki.key_identifier);
+    let subject_key_id = extension::<SubjectKeyIdentifier>(root).ok().flatten();
+    match (authority_key_id, subject_key_id) {
+        (Some(aki), Some(ski)) => aki == ski.0,
+        _ => true,
+    }
+}
+
+/// Validate the link from the top of `x5c` to the trusted `root`, and the constraints of the
+/// whole path with `root` as its anchor.
+fn anchor_chain(x5c: &[&Certificate], root: &Certificate) -> Result<(), X509VerificationError> {
+    let top = x5c.last().ok_or(X509VerificationError::BadRequest {
+        reason: ("'x5c' certificate chain was empty".to_string()),
+    })?;
+    check_extensions(root)?;
+    validate_chain_steps(top, root)?;
+    let mut path = x5c.to_vec();
+    path.push(root);
+    check_path_constraints(&path)
 }
 
 /// Ensure the request JWT is signed by the leaf certificate of the chain, and that the leaf may
@@ -233,7 +375,7 @@ pub fn validate_signature<V: Verifier>(
     })?;
 
     // A leaf certificate should have the digitalSignature bit asserted (RFC 5280 §4.2.1.3) in order to verify request object signatures
-    if let Some((_crit, ku)) = leaf_cert.tbs_certificate.get::<KeyUsage>().ok().flatten() {
+    if let Some(ku) = extension::<KeyUsage>(leaf_cert)? {
         if !ku.digital_signature() {
             return Err(X509VerificationError::LeafNotAuthorizedToSign);
         }
@@ -272,7 +414,8 @@ pub fn validate_signature<V: Verifier>(
     Ok(())
 }
 
-/// Split certificate chain into pairs to check signature validity
+/// Validate the leaf's validity period, each link of `chain` (leaf first), and the constraints of
+/// the path.
 fn validate_full_chain(chain: &[&Certificate]) -> Result<(), X509VerificationError> {
     if chain.is_empty() {
         return Err(X509VerificationError::BadRequest {
@@ -282,20 +425,42 @@ fn validate_full_chain(chain: &[&Certificate]) -> Result<(), X509VerificationErr
     // check leaf cert's validity period, issuers are checked in validate_chain_steps
     check_cert_validity_period(chain[0])?;
 
+    for window in chain.windows(2) {
+        let &[child, parent] = window else { continue };
+        validate_chain_steps(child, parent)?;
+    }
+    check_path_constraints(chain)
+}
+
+/// Check the pathLenConstraint and the nameConstraints of every CA in `path` (leaf first) against
+/// the certificates below it (RFC 5280 §6.1.3 (b), (c) and §6.1.4 (g), (m)).
+fn check_path_constraints(path: &[&Certificate]) -> Result<(), X509VerificationError> {
     // pathLenConstraint counts only non-self-issued intermediates (RFC 5280 §4.2.1.9).
     let mut non_self_issued_below = 0;
-    for (position, window) in chain.windows(2).enumerate() {
+    for (position, window) in path.windows(2).enumerate() {
         let &[child, parent] = window else { continue };
 
         if position > 0 && !is_self_issued(child) {
             non_self_issued_below += 1
         }
-        validate_chain_steps(child, parent)?;
 
-        if let Some(max_path_len) = path_len(parent) {
+        if let Some(max_path_len) = path_len(parent)? {
             if non_self_issued_below > usize::from(max_path_len) {
                 return Err(X509VerificationError::ExceedPathLenConstraint);
             }
+        }
+    }
+
+    for (position, ca) in path.iter().enumerate().skip(1) {
+        let Some(constraints) = extension::<NameConstraints>(ca)? else {
+            continue;
+        };
+        for (below, certificate) in path[..position].iter().enumerate() {
+            // A self-issued intermediate is exempt, the leaf never is (RFC 5280 §6.1.4 (b))
+            if below > 0 && is_self_issued(certificate) {
+                continue;
+            }
+            check_name_constraints(certificate, &constraints)?;
         }
     }
     Ok(())
@@ -306,30 +471,93 @@ fn is_self_issued(cert: &Certificate) -> bool {
     cert.tbs_certificate.subject == cert.tbs_certificate.issuer
 }
 
-fn is_ca(cert: &Certificate) -> bool {
+/// The value of the extension `T` of `cert`, if present. A duplicate or undecodable extension is
+/// an error, never read as absent.
+fn extension<'a, T: Decode<'a> + AssociatedOid>(
+    cert: &'a Certificate,
+) -> Result<Option<T>, X509VerificationError> {
     cert.tbs_certificate
-        .get::<BasicConstraints>()
-        .ok()
-        .flatten()
-        .map(|(_crit, bc)| bc.ca)
-        .unwrap_or(false)
+        .get::<T>()
+        .map(|found| found.map(|(_critical, value)| value))
+        .map_err(|e| X509VerificationError::MalformedExtension {
+            oid: T::OID.to_string(),
+            reason: e.to_string(),
+        })
 }
 
-fn path_len(cert: &Certificate) -> Option<u8> {
-    cert.tbs_certificate
-        .get::<BasicConstraints>()
-        .ok()
-        .flatten()
-        .and_then(|(_crit, bc)| bc.path_len_constraint)
+/// Reject a certificate with a duplicate extension (RFC 5280 §4.2), a malformed extension that
+/// path validation reads, or a critical extension that it does not process.
+fn check_extensions(cert: &Certificate) -> Result<(), X509VerificationError> {
+    let extensions = cert
+        .tbs_certificate
+        .extensions
+        .as_deref()
+        .unwrap_or_default();
+    for (index, ext) in extensions.iter().enumerate() {
+        let oid = ext.extn_id;
+        if extensions[..index].iter().any(|other| other.extn_id == oid) {
+            return Err(X509VerificationError::MalformedExtension {
+                oid: oid.to_string(),
+                reason: "the extension appears more than once".into(),
+            });
+        }
+        let value = ext.extn_value.as_bytes();
+        let decoded = match oid {
+            ID_CE_BASIC_CONSTRAINTS => BasicConstraints::from_der(value).map(drop),
+            ID_CE_KEY_USAGE => KeyUsage::from_der(value).map(drop),
+            ID_CE_NAME_CONSTRAINTS => NameConstraints::from_der(value).map(drop),
+            ID_CE_SUBJECT_ALT_NAME => SubjectAltName::from_der(value).map(drop),
+            ID_CE_SUBJECT_KEY_IDENTIFIER => SubjectKeyIdentifier::from_der(value).map(drop),
+            ID_CE_AUTHORITY_KEY_IDENTIFIER => AuthorityKeyIdentifier::from_der(value).map(drop),
+            ID_CE_POLICY_CONSTRAINTS => {
+                let constraints = PolicyConstraints::from_der(value).map_err(|e| {
+                    X509VerificationError::MalformedExtension {
+                        oid: oid.to_string(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                // Policies are not processed, so a path that must carry an acceptable policy
+                // cannot be validated
+                if constraints.require_explicit_policy.is_some() {
+                    return Err(X509VerificationError::ExplicitPolicyRequired);
+                }
+                Ok(())
+            }
+            // Understood, but without an effect on the path: no extended key usage is required
+            // of a verifier, and with no required certificate policy (RFC 5280 §6.1.1 (c), (e),
+            // (f) with their default values), policy information cannot fail a path. Only a
+            // critical one must still decode.
+            ID_CE_EXT_KEY_USAGE if ext.critical => ExtendedKeyUsage::from_der(value).map(drop),
+            ID_CE_CERTIFICATE_POLICIES if ext.critical => {
+                CertificatePolicies::from_der(value).map(drop)
+            }
+            ID_CE_INHIBIT_ANY_POLICY if ext.critical => InhibitAnyPolicy::from_der(value).map(drop),
+            ID_CE_EXT_KEY_USAGE | ID_CE_CERTIFICATE_POLICIES | ID_CE_INHIBIT_ANY_POLICY => Ok(()),
+            _ if ext.critical => {
+                return Err(X509VerificationError::UnsupportedCriticalExtension {
+                    oid: oid.to_string(),
+                })
+            }
+            _ => Ok(()),
+        };
+        decoded.map_err(|e| X509VerificationError::MalformedExtension {
+            oid: oid.to_string(),
+            reason: e.to_string(),
+        })?;
+    }
+    Ok(())
 }
 
-fn key_cert_sign(cert: &Certificate) -> bool {
-    cert.tbs_certificate
-        .get::<KeyUsage>()
-        .ok()
-        .flatten()
-        .map(|(_crit, bc)| bc.key_cert_sign())
-        .unwrap_or(false)
+fn is_ca(cert: &Certificate) -> Result<bool, X509VerificationError> {
+    Ok(extension::<BasicConstraints>(cert)?.is_some_and(|bc| bc.ca))
+}
+
+fn path_len(cert: &Certificate) -> Result<Option<u8>, X509VerificationError> {
+    Ok(extension::<BasicConstraints>(cert)?.and_then(|bc| bc.path_len_constraint))
+}
+
+fn key_cert_sign(cert: &Certificate) -> Result<bool, X509VerificationError> {
+    Ok(extension::<KeyUsage>(cert)?.is_some_and(|ku| ku.key_cert_sign()))
 }
 
 fn validate_chain_steps(
@@ -342,10 +570,10 @@ fn validate_chain_steps(
         verify_issuer_signature(candidate_issuer, subject)?;
     }
 
-    if !is_ca(candidate_issuer) {
+    if !is_ca(candidate_issuer)? {
         return Err(X509VerificationError::IssuerNotCa);
     }
-    if !key_cert_sign(candidate_issuer) {
+    if !key_cert_sign(candidate_issuer)? {
         return Err(X509VerificationError::IssuerNotAuthorizedToSign);
     }
     // leaf validity was tested previously, verify intermediates + root
@@ -365,6 +593,212 @@ fn check_cert_validity_period(certificate: &Certificate) -> Result<(), X509Verif
     Ok(())
 }
 
+/// A name of a certificate, as name constraints see it.
+enum ConstrainedName<'a> {
+    Dns(&'a str),
+    Directory(&'a Name),
+    Uri(&'a str),
+    /// A name type whose constraints are not processed, by its RFC 5280 name.
+    Other(&'static str),
+}
+
+impl ConstrainedName<'_> {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Dns(_) => "dNSName",
+            Self::Directory(_) => "directoryName",
+            Self::Uri(_) => "uniformResourceIdentifier",
+            Self::Other(kind) => kind,
+        }
+    }
+}
+
+impl std::fmt::Display for ConstrainedName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dns(name) | Self::Uri(name) => write!(f, "{} {name}", self.kind()),
+            Self::Directory(name) => write!(f, "{} {name}", self.kind()),
+            Self::Other(kind) => f.write_str(kind),
+        }
+    }
+}
+
+fn constrained_name(name: &GeneralName) -> ConstrainedName<'_> {
+    match name {
+        GeneralName::DnsName(dns) => ConstrainedName::Dns(dns.as_str()),
+        GeneralName::DirectoryName(dn) => ConstrainedName::Directory(dn),
+        GeneralName::UniformResourceIdentifier(uri) => ConstrainedName::Uri(uri.as_str()),
+        GeneralName::Rfc822Name(_) => ConstrainedName::Other("rfc822Name"),
+        GeneralName::IpAddress(_) => ConstrainedName::Other("iPAddress"),
+        GeneralName::OtherName(_) => ConstrainedName::Other("otherName"),
+        GeneralName::EdiPartyName(_) => ConstrainedName::Other("ediPartyName"),
+        GeneralName::RegisteredId(_) => ConstrainedName::Other("registeredID"),
+    }
+}
+
+/// Check the subject and subjectAltName names of `cert` against a CA's name constraints (RFC
+/// 5280 §4.2.1.10). Each name must be within a permitted subtree of its type, if the CA lists
+/// any, and in no excluded subtree. A constraint on a type that is not processed here rejects a
+/// certificate that has a name of that type.
+fn check_name_constraints(
+    cert: &Certificate,
+    constraints: &NameConstraints,
+) -> Result<(), X509VerificationError> {
+    let alt_names = extension::<SubjectAltName>(cert)?.map(|san| san.0);
+    let subject = &cert.tbs_certificate.subject;
+    let mut names: Vec<ConstrainedName> =
+        alt_names.iter().flatten().map(constrained_name).collect();
+    if !subject.0.is_empty() {
+        names.push(ConstrainedName::Directory(subject));
+    }
+    // An emailAddress attribute in the subject is an rfc822Name (RFC 5280 §4.2.1.10)
+    if subject
+        .0
+        .iter()
+        .flat_map(|rdn| rdn.0.iter())
+        .any(|attribute| attribute.oid == EMAIL_ADDRESS)
+    {
+        names.push(ConstrainedName::Other("rfc822Name"));
+    }
+
+    let permitted = constraints
+        .permitted_subtrees
+        .as_deref()
+        .unwrap_or_default();
+    let excluded = constraints.excluded_subtrees.as_deref().unwrap_or_default();
+    for subtree in permitted.iter().chain(excluded) {
+        // RFC 5280 §4.2.1.10: minimum MUST be zero, and maximum MUST be absent
+        if subtree.minimum != 0 || subtree.maximum.is_some() {
+            return Err(X509VerificationError::MalformedExtension {
+                oid: ID_CE_NAME_CONSTRAINTS.to_string(),
+                reason: "a subtree sets minimum or maximum".into(),
+            });
+        }
+    }
+
+    for name in &names {
+        let violation = || X509VerificationError::NameConstraintViolation {
+            name: name.to_string(),
+        };
+        let permitted = subtrees_of_kind(permitted, name.kind());
+        let excluded = subtrees_of_kind(excluded, name.kind());
+        if permitted.is_empty() && excluded.is_empty() {
+            continue;
+        }
+        if matches!(name, ConstrainedName::Other(_)) {
+            return Err(violation());
+        }
+        if !permitted.is_empty() && !permitted.iter().any(|base| name_within(name, base, false)) {
+            return Err(violation());
+        }
+        if excluded.iter().any(|base| name_within(name, base, true)) {
+            return Err(violation());
+        }
+    }
+    Ok(())
+}
+
+fn subtrees_of_kind<'a>(subtrees: &'a [GeneralSubtree], kind: &str) -> Vec<ConstrainedName<'a>> {
+    subtrees
+        .iter()
+        .map(|subtree| constrained_name(&subtree.base))
+        .filter(|base| base.kind() == kind)
+        .collect()
+}
+
+/// Whether `name` is within the subtree `base` of the same type. For an `excluded` subtree, also
+/// true when a wildcard DNS name could match a name within `base`. A URI without a host is never
+/// within a permitted subtree and always within an excluded one, so any URI constraint rejects
+/// it.
+fn name_within(name: &ConstrainedName, base: &ConstrainedName, excluded: bool) -> bool {
+    match (name, base) {
+        (ConstrainedName::Dns(name), ConstrainedName::Dns(base)) => {
+            let name = name.to_ascii_lowercase();
+            let base = base.to_ascii_lowercase();
+            if dns_within(&name, &base) {
+                return true;
+            }
+            // `*.bank.example` matches `www.bank.example`, which is within an excluded
+            // `www.bank.example`
+            excluded
+                && name.strip_prefix("*.").is_some_and(|domain| {
+                    // The wildcard stands for a single label
+                    base.split_once('.')
+                        .is_some_and(|(_, parent)| parent == domain)
+                })
+        }
+        (ConstrainedName::Directory(name), ConstrainedName::Directory(base)) => {
+            base.0.len() <= name.0.len()
+                && base.0.iter().zip(name.0.iter()).all(|(base_rdn, rdn)| {
+                    base_rdn.0.len() == rdn.0.len()
+                        && base_rdn.0.iter().all(|base_attribute| {
+                            rdn.0
+                                .iter()
+                                .any(|attribute| attribute_matches(attribute, base_attribute))
+                        })
+                })
+        }
+        (ConstrainedName::Uri(uri), ConstrainedName::Uri(base)) => {
+            let Some(host) = url::Url::parse(uri)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            else {
+                return excluded;
+            };
+            let base = base.to_ascii_lowercase();
+            // A URI constraint is a host, or a domain when it starts with a period
+            if base.starts_with('.') {
+                host.ends_with(&base)
+            } else {
+                host == base
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether the DNS name `name` is `base` or one of its subdomains, compared by whole labels. A
+/// `base` that starts with a period matches subdomains only, and an empty `base` matches every
+/// name. Both must already be lowercase.
+fn dns_within(name: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return true;
+    }
+    if base.starts_with('.') {
+        return name.ends_with(base);
+    }
+    name == base
+        || name
+            .strip_suffix(base)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// RFC 5280 §7.1 compares attribute values after RFC 4518 string preparation; this compares
+/// them as text without case and with runs of spaces folded, or byte for byte otherwise.
+fn attribute_matches(attribute: &AttributeTypeAndValue, base: &AttributeTypeAndValue) -> bool {
+    if attribute.oid != base.oid {
+        return false;
+    }
+    if attribute.value == base.value {
+        return true;
+    }
+    fn text(attribute: &AttributeTypeAndValue) -> Option<String> {
+        let value = DirectoryString::from_der(&attribute.value.to_der().ok()?).ok()?;
+        let text = match value {
+            DirectoryString::PrintableString(s) => s.to_string(),
+            DirectoryString::TeletexString(s) => s.to_string(),
+            DirectoryString::Utf8String(s) => s,
+        };
+        Some(
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase(),
+        )
+    }
+    matches!((text(attribute), text(base)), (Some(a), Some(b)) if a == b)
+}
+
 fn verify_issuer_signature(
     candidate_issuer: &Certificate,
     subject: &Certificate,
@@ -378,23 +812,21 @@ fn verify_issuer_signature(
         .to_der()
         .context("failed to encode subject TBS certificate")
         .map_err(invalid_sig)?;
+    // RFC 5280 §4.1.1.2: the signed algorithm identifier must be the outer one
+    if subject.signature_algorithm != subject.tbs_certificate.signature {
+        return Err(X509VerificationError::IssuerSignatureInvalid {
+            reason: "signatureAlgorithm differs from the signature field it signs".into(),
+        });
+    }
     let sig = subject.signature.raw_bytes();
     let oid = subject.signature_algorithm.oid;
 
     let result = if oid == ECDSA_WITH_SHA_256 {
-        let verifier = P256Verifier::from_spki(spki, String::from("ES256")).map_err(invalid_sig)?;
-        let raw = p256::ecdsa::Signature::from_der(sig)
-            .context("failed to parse P-256 certificate signature")
-            .map_err(invalid_sig)?
-            .to_bytes();
-        verifier.verify(&tbs, raw.as_slice())
+        verify_ecdsa(spki, &Sha256::digest(&tbs), sig)?
     } else if oid == ECDSA_WITH_SHA_384 {
-        let verifier = P384Verifier::from_spki(spki, String::from("ES384")).map_err(invalid_sig)?;
-        let raw = p384::ecdsa::Signature::from_der(sig)
-            .context("failed to parse P-384 certificate signature")
-            .map_err(invalid_sig)?
-            .to_bytes();
-        verifier.verify(&tbs, raw.as_slice())
+        verify_ecdsa(spki, &Sha384::digest(&tbs), sig)?
+    } else if oid == ECDSA_WITH_SHA_512 {
+        verify_ecdsa(spki, &Sha512::digest(&tbs), sig)?
     } else if oid == SHA_256_WITH_RSA_ENCRYPTION {
         RsaVerifier::from_spki(spki, String::from("RS256"))
             .map_err(invalid_sig)?
@@ -416,6 +848,38 @@ fn verify_issuer_signature(
     result.map_err(invalid_sig)
 }
 
+/// Verify a DER ECDSA signature over `prehash`. The curve comes from the issuer's key, and the
+/// digest from the signature algorithm: X.509 allows, for example, a P-384 key to sign with
+/// SHA-256.
+fn verify_ecdsa(
+    spki: SubjectPublicKeyInfoRef<'_>,
+    prehash: &[u8],
+    signature: &[u8],
+) -> Result<Result<()>, X509VerificationError> {
+    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+
+    let curve = spki
+        .algorithm
+        .parameters_oid()
+        .context("the issuer's key is not an EC key with a named curve")
+        .map_err(invalid_sig)?;
+    Ok(if curve == SECP_256_R_1 {
+        let key = p256::ecdsa::VerifyingKey::try_from(spki).map_err(invalid_sig)?;
+        p256::ecdsa::Signature::from_der(signature)
+            .and_then(|signature| key.verify_prehash(prehash, &signature))
+            .map_err(anyhow::Error::from)
+    } else if curve == SECP_384_R_1 {
+        let key = p384::ecdsa::VerifyingKey::try_from(spki).map_err(invalid_sig)?;
+        p384::ecdsa::Signature::from_der(signature)
+            .and_then(|signature| key.verify_prehash(prehash, &signature))
+            .map_err(anyhow::Error::from)
+    } else {
+        return Err(X509VerificationError::UnsupportedAlgorithm {
+            oid: curve.to_string(),
+        });
+    })
+}
+
 fn invalid_sig<E: std::fmt::Debug>(e: E) -> X509VerificationError {
     X509VerificationError::IssuerSignatureInvalid {
         reason: format!("{e:?}"),
@@ -425,7 +889,10 @@ fn invalid_sig<E: std::fmt::Debug>(e: E) -> X509VerificationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::authorization_request::verification::test_util::*;
+    use crate::core::authorization_request::verification::{
+        test_util::*,
+        verifier::{P256Verifier, P384Verifier},
+    };
     use rcgen::{
         DistinguishedName,
         KeyUsagePurpose::{DigitalSignature, KeyCertSign, KeyEncipherment},

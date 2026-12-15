@@ -22,6 +22,8 @@ use super::{
 pub mod did;
 pub mod verifier;
 pub mod x509;
+#[cfg(test)]
+mod x509_chain_tests;
 pub mod x509_hash;
 pub mod x509_san;
 
