@@ -5,8 +5,8 @@
 ### X.509 verifier authentication (`skit-backport`)
 
 Trust chain validation for `x509_san_dns` and `x509_hash` Request Objects, backported from `main`
-(#78), with OID4VP 1.0 §5.9.3 applied whether or not trust roots are configured. Callers that
-bump to this revision should expect:
+(#78), applied whether or not trust roots are configured. Callers that bump to this revision
+should expect:
 
 - **BREAKING**: `x509_san::validate` takes a new `trusted_client_ids: Option<&[ClientId]>`
   argument and returns `Result<X509Trust>` instead of `Result<()>`.
@@ -16,13 +16,18 @@ bump to this revision should expect:
 - **BREAKING**: an `x509_san_dns` certificate that does not chain to a trusted root is accepted
   only when the response goes to the host it names: the `response_uri` / `redirect_uri` host,
   or, over the DC API, the host of every `expected_origins` entry. The result is then
-  `X509Trust::Untrusted`, and the verifier's identity must not be shown as authenticated.
+  `X509Trust::Untrusted`, and the verifier's identity must not be shown as authenticated. This is
+  a policy of this crate: OID4VP 1.0 §5.9.3 requires a trusted chain, so a Wallet that applies it
+  strictly must reject `Untrusted`.
 - **BREAKING**: outside the DC API, an `x509_san_dns` request must use a `response_uri` /
-  `redirect_uri` on the client_id's host even when its chain is trusted. Only a client_id listed
-  in `trusted_client_ids`, with a trusted chain, may choose another host.
+  `redirect_uri` on the client_id's host even when its chain is trusted (OID4VP 1.0 §5.9.3).
+  Only a client_id listed in `trusted_client_ids`, with a trusted chain, may choose another host.
 - **BREAKING**: an `x509_hash` request is rejected unless its chain leads to a trusted root.
+- A request rejected because its certificate is not trusted fails with
+  `x509::UntrustedCertificate`, which callers can `downcast_ref` and which keeps the
+  `X509VerificationError`.
 - **BREAKING**: parsing an `AuthorizationRequestObject` fails with "'response_mode' is required"
-  when `response_mode` is missing (OID4VP 1.0 §5.1). It used to default to `direct_post`.
+  when `response_mode` is missing (OID4VP 1.0 §5.2). It used to default to `direct_post`.
 - A leaf certificate with a KeyUsage extension must assert digitalSignature.
 - Every certificate in `x5c` must be valid DER, not only the leaf.
 - `x5c` entries are decoded with or without `=` padding, as before. `main` accepts padded base64

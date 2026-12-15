@@ -362,6 +362,25 @@ pub(crate) mod test_util {
         (chain, key)
     }
 
+    /// A root, an expired leaf it issued for `dns_name`, and the leaf's key.
+    pub fn expired_leaf(dns_name: &str) -> (Certificate, Certificate, SigningKey) {
+        use rcgen::{date_time_ymd, BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let root_key = KeyPair::generate().unwrap();
+        let mut root_params = CertificateParams::new(vec!["root.example".into()]).unwrap();
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_params.key_usages = vec![KeyCertSign];
+        let root = root_params.self_signed(&root_key).unwrap();
+
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![dns_name.into()]).unwrap();
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2021, 1, 1);
+        let leaf = params.signed_by(&key, &root, &root_key).unwrap();
+        let key = SigningKey::from_pkcs8_der(&key.serialize_der()).unwrap();
+        (to_x509(&root), to_x509(&leaf), key)
+    }
+
     pub fn wallet() -> WalletMetadata {
         WalletMetadata::openid4vp_scheme_static() // supports ES256
     }
