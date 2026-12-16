@@ -13,7 +13,8 @@ use crate::core::{
             ResponseMode::{self},
         },
         verification::x509::{
-            get_header_certificate, validate_chain, validate_signature, X509Trust,
+            get_header_certificate, validate_chain, validate_signature, UntrustedCertificate,
+            X509Trust,
         },
         AuthorizationRequestObject,
     },
@@ -29,19 +30,20 @@ use super::verifier::Verifier;
 /// 1. The JWT header contains an `x5c` array with at least one certificate
 /// 2. A DNS Subject Alternative Name of the leaf certificate matches the client_id
 /// 3. The JWT signature is valid using the leaf certificate's public key
-/// 4. The certificate chain leads to one of `trusted_roots`. If it does not, for any reason (no
-///    roots, an unknown root, or an expired or otherwise invalid certificate in the chain), the
-///    certificate is untrusted: the request is accepted only when its response goes back to the
-///    host the certificate names, and the result is [`X509Trust::Untrusted`]:
+/// 4. The certificate chain leads to one of `trusted_roots`
+/// 5. The response goes to the host the certificate names:
 ///    - outside the DC API, the FQDN of the `response_uri` / `redirect_uri` must equal the
-///      client_id;
-///    - over the DC API, the host of every `expected_origins` entry must equal the client_id. The
-///      caller must also check that the calling origin is one of `expected_origins` (OID4VP 1.0
-///      Appendix A), as it must for any signed DC API request.
-/// 5. Outside the DC API, the FQDN of the `response_uri` / `redirect_uri` must equal the
-///    client_id even when the chain is trusted (OID4VP 1.0 §5.9.3), unless the chain is trusted
-///    and the client_id is in `trusted_client_ids`: then the verifier may choose any
-///    `response_uri`.
+///      client_id, unless the chain is trusted and the client_id is in `trusted_client_ids`
+///      (OID4VP 1.0 §5.9.3);
+///    - over the DC API, the host of every `expected_origins` entry must equal the client_id,
+///      unless the chain is trusted. The caller must also check that the calling origin is one of
+///      `expected_origins` (OID4VP 1.0 Appendix A), as it must for any signed DC API request.
+///
+/// A request that fails only check 4 (no roots, an unknown root, or an expired or otherwise
+/// invalid certificate in the chain) is accepted as [`X509Trust::Untrusted`], because its response
+/// still goes to the host it names. This is a policy of this crate: OID4VP 1.0 §5.9.3 requires the
+/// Wallet to validate the trust chain, so a Wallet that applies it strictly must reject that
+/// result. A request that fails both 4 and 5 is rejected with [`UntrustedCertificate`].
 ///
 /// # Arguments
 ///
@@ -49,8 +51,8 @@ use super::verifier::Verifier;
 /// * `request_object` - The decoded authorization request object
 /// * `request_jwt` - The original JWT string
 /// * `trusted_roots` - Trusted root certificates for chain validation. `None` and an empty slice
-///   both mean that no certificate is trusted, so only the FQDN fallback above can accept the
-///   request.
+///   both mean that no certificate is trusted, so every accepted request is
+///   [`X509Trust::Untrusted`].
 /// * `trusted_client_ids` - `client_id` values that may choose any `response_uri` when their
 ///   chain is trusted. `None` and an empty slice both mean that every client_id must use a
 ///   `response_uri` on its own host.
@@ -109,23 +111,24 @@ pub fn validate<V: Verifier>(
 
     if is_dc {
         if let Some(chain_error) = &chain_error {
+            let untrusted = |context: &str| UntrustedCertificate::new(context, chain_error.clone());
             let expected_origins: ExpectedOrigins = request_object
                 .get()
-                .context("expected_origins is required for an untrusted x509_san_dns certificate over the DC API")?
+                .ok_or_else(|| untrusted("expected_origins is required for an untrusted x509_san_dns certificate over the DC API"))?
                 .context("failed to parse expected_origins")?;
             if expected_origins.0.is_empty() {
-                bail!(
-                    "the certificate is not trusted ({chain_error}) and expected_origins is empty"
-                );
+                bail!(untrusted(
+                    "expected_origins is empty, and the certificate is not trusted"
+                ));
             }
             for origin in &expected_origins.0 {
                 let host = Url::parse(origin)
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_owned));
                 if !host.is_some_and(|host| host.eq_ignore_ascii_case(client_id_source)) {
-                    bail!(
-                        "expected origin {origin} does not match client_id {client_id_source}, and the certificate is not trusted: {chain_error}"
-                    );
+                    bail!(untrusted(&format!(
+                        "expected origin {origin} does not match client_id {client_id_source}, and the certificate is not trusted"
+                    )));
                 }
             }
         }
@@ -148,9 +151,10 @@ pub fn validate<V: Verifier>(
                 .context("no host found in redirect_uri")?;
             if !fqdn.eq_ignore_ascii_case(client_id_source) {
                 match &chain_error {
-                    Some(chain_error) => bail!(
-                        "redirect_uri FQDN {fqdn} does not match client_id {client_id_source}, and the certificate is not trusted: {chain_error}"
-                    ),
+                    Some(chain_error) => bail!(UntrustedCertificate::new(
+                        &format!("redirect_uri FQDN {fqdn} does not match client_id {client_id_source}, and the certificate is not trusted"),
+                        chain_error.clone(),
+                    )),
                     None => bail!(
                         "redirect_uri FQDN {fqdn} does not match client_id {client_id_source}"
                     ),
@@ -172,7 +176,10 @@ pub fn validate<V: Verifier>(
 mod tests {
     use super::*;
     use crate::core::{
-        authorization_request::verification::verifier::P256Verifier, object::UntypedObject,
+        authorization_request::verification::{
+            verifier::P256Verifier, x509::X509VerificationError,
+        },
+        object::UntypedObject,
     };
 
     use base64::{
@@ -542,8 +549,8 @@ mod tests {
 
     #[test]
     fn untrusted_certificate_is_accepted_when_response_uri_host_matches() {
-        // OID4VP 1.0 §5.9.3: without trust in the certificate, the response must go to the
-        // host it names
+        // A policy of this crate, not a rule of OID4VP 1.0 §5.9.3: the response still goes to the
+        // host the certificate names
         let (leaf, key) = self_signed_leaf("leaf.example");
         let (other_chain, _) = issued_chain(&[
             &rcgen::PKCS_ECDSA_P256_SHA256,
@@ -596,6 +603,63 @@ mod tests {
     }
 
     #[test]
+    fn rejected_untrusted_certificate_is_a_typed_error() {
+        let (chain, key) = issued_chain(&[
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        ]);
+        let roots = [chain.last().unwrap().clone()];
+        let other_host = "https://other.example/response";
+        let mut no_origins = dc_api_claims(&[]);
+        no_origins
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_origins");
+        for claims in [
+            direct_post_claims(other_host),
+            dc_api_claims(&["https://other.example"]),
+            dc_api_claims(&[]),
+            no_origins,
+        ] {
+            let error = validate_claims(claims, &[&chain[0]], &key, None).unwrap_err();
+            let untrusted = error.downcast_ref::<UntrustedCertificate>().unwrap();
+            assert_eq!(untrusted.chain_error, X509VerificationError::NoTrustedRoots);
+            assert!(error
+                .to_string()
+                .ends_with(": no trusted roots are configured"));
+        }
+
+        // The host rule also rejects a trusted chain, and that is not an untrusted certificate
+        let error = validate_claims(
+            direct_post_claims(other_host),
+            &[&chain[0]],
+            &key,
+            Some(&roots),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<UntrustedCertificate>().is_none());
+    }
+
+    #[test]
+    fn expired_certificate_under_a_trusted_root_is_untrusted() {
+        let (root, leaf, key) = expired_leaf("leaf.example");
+        let validate = |uri| {
+            validate_claims(
+                direct_post_claims(uri),
+                &[&leaf],
+                &key,
+                Some(std::slice::from_ref(&root)),
+            )
+        };
+        let trust = validate("https://leaf.example/response").unwrap();
+        assert_eq!(trust, X509Trust::Untrusted);
+
+        let error = validate("https://other.example/response").unwrap_err();
+        let untrusted = error.downcast_ref::<UntrustedCertificate>().unwrap();
+        assert_eq!(untrusted.chain_error, X509VerificationError::Expired);
+    }
+
+    #[test]
     fn untrusted_certificate_still_needs_a_valid_signature() {
         let (leaf, _) = self_signed_leaf("leaf.example");
         let (_, other_key) = self_signed_leaf("leaf.example");
@@ -605,8 +669,9 @@ mod tests {
             &other_key,
             None,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        assert!(error.downcast_ref::<UntrustedCertificate>().is_none());
+        let error = error.to_string();
         assert!(error.contains("signature could not be verified"), "{error}");
     }
 

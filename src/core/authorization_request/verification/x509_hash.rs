@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
 use tracing::debug;
@@ -7,7 +7,9 @@ use x509_cert::{der::Encode, Certificate};
 use crate::core::{
     authorization_request::{
         parameters::ClientIdScheme,
-        verification::x509::{get_header_certificate, validate_chain, validate_signature},
+        verification::x509::{
+            get_header_certificate, validate_chain, validate_signature, UntrustedCertificate,
+        },
         AuthorizationRequestObject,
     },
     metadata::WalletMetadata,
@@ -23,7 +25,8 @@ use super::verifier::Verifier;
 /// 2. The base64url-encoded SHA-256 hash of the leaf certificate matches the client_id
 /// 3. The JWT signature is valid using the leaf certificate's public key
 /// 4. The certificate chain leads to one of `trusted_roots`. A hash names no host, so there is
-///    no `response_uri` fallback as for `x509_san_dns`: an untrusted chain rejects the request.
+///    no `response_uri` fallback as for `x509_san_dns`: an untrusted chain rejects the request
+///    with [`UntrustedCertificate`].
 ///
 /// # Arguments
 ///
@@ -68,7 +71,7 @@ pub fn validate<V: Verifier>(
 
     validate_signature::<V>(&chain, alg, request_jwt)?;
     validate_chain(&chain, trusted_roots)
-        .map_err(|e| anyhow!("the x509_hash certificate is not trusted: {e}"))?;
+        .map_err(|e| UntrustedCertificate::new("the x509_hash certificate is not trusted", e))?;
     Ok(())
 }
 
@@ -76,7 +79,10 @@ pub fn validate<V: Verifier>(
 mod tests {
     use super::*;
     use crate::core::{
-        authorization_request::verification::verifier::P256Verifier, object::UntypedObject,
+        authorization_request::verification::{
+            verifier::P256Verifier, x509::X509VerificationError,
+        },
+        object::UntypedObject,
     };
 
     use base64::{
@@ -281,13 +287,39 @@ mod tests {
                 .try_into()
                 .unwrap();
         for roots in [None, Some(&[][..])] {
-            let error = validate::<P256Verifier>(&wallet(), &request, jwt.clone(), roots)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("not trusted") && error.contains("no trusted roots"),
-                "{error}"
+            let error =
+                validate::<P256Verifier>(&wallet(), &request, jwt.clone(), roots).unwrap_err();
+            let untrusted = error.downcast_ref::<UntrustedCertificate>().unwrap();
+            assert_eq!(untrusted.chain_error, X509VerificationError::NoTrustedRoots);
+            assert_eq!(
+                error.to_string(),
+                "the x509_hash certificate is not trusted: no trusted roots are configured"
             );
         }
+    }
+
+    #[test]
+    fn expired_certificate_under_a_trusted_root_is_rejected() {
+        let (root, leaf, key) = expired_leaf("leaf.example");
+        let leaf_hash = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(leaf.to_der().unwrap()));
+        let jwt = make_jwt(
+            x5c_header("ES256", &[&leaf]),
+            json!({
+                "client_id": format!("x509_hash:{leaf_hash}"),
+                "response_type": "vp_token",
+                "nonce": "abc123",
+                "response_mode": "direct_post",
+                "response_uri": "https://leaf.example/response",
+            }),
+            &key,
+        );
+        let request: AuthorizationRequestObject =
+            ssi::claims::jwt::decode_unverified::<UntypedObject>(&jwt)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let error = validate::<P256Verifier>(&wallet(), &request, jwt, Some(&[root])).unwrap_err();
+        let untrusted = error.downcast_ref::<UntrustedCertificate>().unwrap();
+        assert_eq!(untrusted.chain_error, X509VerificationError::Expired);
     }
 }
