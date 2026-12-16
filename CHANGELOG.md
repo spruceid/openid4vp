@@ -5,7 +5,7 @@
 ### X.509 verifier authentication (`skit-backport`)
 
 Trust chain validation for `x509_san_dns` and `x509_hash` Request Objects, backported from `main`
-(#78), applied whether or not trust roots are configured. Callers that bump to this revision
+(#78, #97), applied whether or not trust roots are configured. Callers that bump to this revision
 should expect:
 
 - **BREAKING**: `x509_san::validate` takes a new `trusted_client_ids: Option<&[ClientId]>`
