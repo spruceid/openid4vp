@@ -23,6 +23,33 @@ should expect:
   `redirect_uri` on the client_id's host even when its chain is trusted (OID4VP 1.0 §5.9.3).
   Only a client_id listed in `trusted_client_ids`, with a trusted chain, may choose another host.
 - **BREAKING**: an `x509_hash` request is rejected unless its chain leads to a trusted root.
+- **BREAKING**: only a sound chain that no configured root anchors may use the `x509_san_dns`
+  host rule above (`NoTrustedRoots`, `UntrustedRoot`, `NoValidTrustedRoot`; see
+  `X509VerificationError::is_unanchored`). Any other chain error rejects the request with
+  `x509::UntrustedCertificate`, whatever the host and over the DC API too: an expired or not yet
+  valid certificate, a bad issuer signature, an issuer that is not a CA or may not sign
+  certificates, a pathLenConstraint or name constraint violation, an unsupported critical
+  extension, signature algorithm or explicit policy requirement, or a duplicate or malformed
+  extension.
+- **BREAKING**: `validate_chain` checks the `x5c` certificates before it looks for a trusted root,
+  so these errors are found with no roots configured too. A trusted root whose name is the top
+  certificate's issuer (and whose subjectKeyIdentifier does not differ from the
+  authorityKeyIdentifier) must verify it: if none of the roots with that name does, the error
+  says why, instead of `NoValidTrustedRoot`.
+- **BREAKING**: `validate_chain` processes nameConstraints (RFC 5280 §4.2.1.10) of every CA in the
+  path, the trust anchor's included: permitted and excluded `dNSName`, `directoryName` (also
+  against the subject) and `uniformResourceIdentifier` subtrees. A constraint on another name
+  type rejects a certificate that has a name of that type.
+- **BREAKING**: a critical extension that `validate_chain` does not process rejects the path
+  (RFC 5280 §4.2). Understood: basicConstraints, keyUsage, nameConstraints, subjectAltName, key
+  identifiers, extKeyUsage, certificatePolicies, inhibitAnyPolicy, and policyConstraints without
+  requireExplicitPolicy. The leaf's extKeyUsage is not enforced (OID4VP 1.0 defines none for
+  verifiers), and revocation is not checked.
+- Certificate signatures: ECDSA takes the curve from the issuer's key and the digest from the
+  signature algorithm, so a P-384 key signing with SHA-256 verifies. ECDSA with SHA-512 is
+  supported. A certificate whose signatureAlgorithm differs from the signed one is rejected.
+- New `X509VerificationError` variants: `UnsupportedCriticalExtension`, `MalformedExtension`,
+  `NameConstraintViolation`, `ExplicitPolicyRequired`.
 - A request rejected because its certificate is not trusted fails with
   `x509::UntrustedCertificate`, which callers can `downcast_ref` and which keeps the
   `X509VerificationError`.
