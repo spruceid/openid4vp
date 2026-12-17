@@ -693,9 +693,12 @@ mod tests {
     use sha2::{Digest, Sha256};
     use x509_cert::der::Decode;
 
-    fn new_ca() -> (rcgen::Certificate, KeyPair) {
+    fn new_ca(common_name: &str) -> (rcgen::Certificate, KeyPair) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
         (params.self_signed(&key).unwrap(), key)
@@ -741,8 +744,8 @@ mod tests {
 
     #[tokio::test]
     async fn x509_hash_request_needs_a_configured_trusted_root() {
-        let (ca, ca_key) = new_ca();
-        let (other_ca, _) = new_ca();
+        let (ca, ca_key) = new_ca("Verifier CA");
+        let (other_ca, _) = new_ca("Other CA");
         let root = |cert: &rcgen::Certificate| Certificate::from_der(cert.der()).unwrap();
         let mut config = Config::default();
         let url = x509_hash_request(&config, &ca, &ca_key);
