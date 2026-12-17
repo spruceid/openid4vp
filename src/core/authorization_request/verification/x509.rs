@@ -288,10 +288,12 @@ pub fn validate_chain(
         }
         // A self-issued certificate is normally signed by its own key, so a trusted root with
         // the same name whose key did not sign it says nothing about the chain. One whose key
-        // did (a CA key rollover) must anchor it: if the path then fails, report why.
+        // did (a CA key rollover) must anchor it: if the path then fails, report why. A root
+        // that is not a CA anchors nothing, so a pinned non-CA certificate stays unanchored.
         let mut first_error = None;
         for root in trusted_roots
             .iter()
+            .filter(|root| matches!(is_ca(root), Ok(true)))
             .filter(|root| root.tbs_certificate.subject == top.tbs_certificate.issuer)
             .filter(|root| verify_issuer_signature(root, top).is_ok())
         {

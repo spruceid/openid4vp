@@ -1056,7 +1056,12 @@ mod path_validation {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf = to_x509(&leaf_params("bank.example").self_signed(&key).unwrap());
         let root = new_root("Test Root");
-        for roots in [None, Some(&[root.x509()][..])] {
+        // Also when the leaf itself is listed: a root that is not a CA anchors nothing.
+        for roots in [
+            None,
+            Some(&[root.x509()][..]),
+            Some(std::slice::from_ref(&leaf)),
+        ] {
             let error = validate_chain(std::slice::from_ref(&leaf), roots).unwrap_err();
             assert!(error.is_unanchored(), "{error:?}");
         }
